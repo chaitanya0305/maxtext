@@ -17,10 +17,13 @@
 The parity tests against the plain-PyTorch reference are in deepseek_v41_vs_reference_test.py.
 """
 
+import functools
 import sys
+import types
 import unittest
 
 from absl.testing import parameterized
+from flax import nnx
 import jax
 import jax.numpy as jnp
 import ml_dtypes
@@ -28,9 +31,13 @@ import numpy as np
 
 from maxtext.checkpoint_conversion.utils import hf_streaming_load
 from maxtext.checkpoint_conversion.utils import param_mapping
+from maxtext.common.common_types import DecoderBlockType, MODEL_MODE_TRAIN
 from maxtext.configs import pyconfig
+from maxtext.layers import attention_deepseek41
 from maxtext.layers import engram_deepseek41
 from maxtext.models import deepseek41
+from maxtext.utils import maxtext_utils
+from maxtext.utils import model_creation_utils
 
 _FP4_E2M1 = np.array(param_mapping._FP4_E2M1_VALUES, np.float32)  # pylint: disable=protected-access
 
@@ -223,11 +230,10 @@ class ConfigValidationTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "ds41_engram_max_ngram_size must be >= 2"):
       _flash_config(ds41_engram_max_ngram_size=1, override_model_config=True)
 
-  def test_rejects_training_moe_balancing(self):
-    with self.assertRaisesRegex(ValueError, "routing bias updates or the load-balancing loss"):
-      _flash_config(routed_bias_update_rate=0.001, override_model_config=True)
-    with self.assertRaisesRegex(ValueError, "routing bias updates or the load-balancing loss"):
-      _flash_config(load_balance_loss_weight=0.0001, override_model_config=True)
+  def test_allows_training_moe_balancing(self):
+    cfg = _flash_config()
+    self.assertEqual(cfg.routed_bias_update_rate, 0.001)
+    self.assertEqual(cfg.load_balance_loss_weight, 0.0001)
 
   def test_gate_matmul_precision(self):
     self.assertEqual(_flash_config().gate_matmul_precision, "highest")
@@ -235,6 +241,33 @@ class ConfigValidationTest(parameterized.TestCase):
 
   def test_muon_allowed(self):
     self.assertEqual(_flash_config(opt_type="muon").opt_type, "muon")
+
+  def test_cli_overrides_and_engram_row_padding(self):
+    cfg = pyconfig.initialize(
+        [
+            sys.argv[0],
+            "src/maxtext/configs/base.yml",
+            "run_name=deepseek41_cli_override_test",
+            "enable_checkpointing=False",
+            "skip_jax_distributed_system=True",
+            "model_name=deepseek4.1-flash",
+            "ds41_per_layer_remat=False",
+            "ds41_attention_chunk=256",
+            "ds41_engram_lookup=psum_scatter",
+            "ds41_engram_a2a_capacity_factor=3.0",
+        ]
+    )
+    self.assertFalse(cfg.ds41_per_layer_remat)
+    self.assertEqual(cfg.ds41_attention_chunk, 256)
+    self.assertEqual(cfg.ds41_engram_lookup, "psum_scatter")
+    self.assertEqual(cfg.ds41_engram_a2a_capacity_factor, 3.0)
+    for rows in engram_deepseek41.engram_num_embeddings(cfg):
+      padded = engram_deepseek41.padded_engram_rows(rows)
+      self.assertEqual(padded % 8192, 0)
+
+  def test_flash_engram_table_rows_padded_to_8192(self):
+    for rows in (384_007_168, 384_017_408):
+      self.assertEqual(engram_deepseek41.padded_engram_rows(rows) % 8192, 0)
 
 
 class CheckpointHookTest(parameterized.TestCase):
@@ -324,8 +357,6 @@ class MuonTest(unittest.TestCase):
 class RotaryTest(unittest.TestCase):
 
   def test_inv_freq_computed_on_host_in_float64(self):
-    from maxtext.layers import attention_deepseek41  # pylint: disable=import-outside-toplevel
-
     rope = attention_deepseek41.DeepSeek41RotaryEmbedding(
         head_dim=512,
         partial_rotary_factor=64 / 512,
@@ -383,9 +414,6 @@ _TINY = {
 
 
 def _tiny_model(scan_layers):
-  from flax import nnx  # pylint: disable=import-outside-toplevel
-  from maxtext.utils import maxtext_utils, model_creation_utils  # pylint: disable=import-outside-toplevel
-
   config = _flash_config("deepseek4.1-flash-mini", scan_layers=scan_layers, **_TINY)
   mesh = jax.sharding.Mesh(maxtext_utils.create_device_mesh(config), config.mesh_axes)
   return config, model_creation_utils.from_config(config, mesh=mesh, rngs=nnx.Rngs(0))
@@ -423,7 +451,6 @@ class TinyForwardTest(unittest.TestCase):
 
   def test_scanned_matches_unscanned(self):
     """The scanned segments (stacks, carry plans and placeholders) compute what the unscanned layers do."""
-    from flax import nnx  # pylint: disable=import-outside-toplevel
     from maxtext.layers import moe  # pylint: disable=import-outside-toplevel
 
     config, unscanned = _tiny_model(scan_layers=False)
@@ -475,6 +502,438 @@ class DecodeGuardTest(unittest.TestCase):
           enable_dropout=False,
           model_mode=MODEL_MODE_AUTOREGRESSIVE,
       )
+
+
+class TflopsCalculationTest(unittest.TestCase):
+  """Verifies peak-roofline training TFLOPs calculation for DeepSeek-V4.1-Flash."""
+
+  def test_deepseek41_tflops_training_per_device(self):
+    config = _flash_config(per_device_batch_size=1.0, max_target_length=4096)
+    (
+        total_tflops,
+        weight_tflops,
+        attn_tflops,
+    ) = maxtext_utils.calculate_tflops_training_per_device(config, log=False)
+    self.assertAlmostEqual(total_tflops, weight_tflops + attn_tflops, places=5)
+    # Peak roofline for deepseek4.1-flash (pdb=1, seq=4096) is ~434.55 TFLOPs
+    # (learnable_weights ~396.63 TFLOPs, attention/indexer scoring ~37.92 TFLOPs),
+    # significantly lower than the unfactored dense MHA fallback (728.67 TFLOPs).
+    self.assertAlmostEqual(weight_tflops, 396.63, delta=0.1)
+    self.assertAlmostEqual(attn_tflops, 37.92, delta=0.1)
+    self.assertAlmostEqual(total_tflops, 434.55, delta=0.1)
+
+    # Shrinking to 4 layers with 1 active engram layer ([1] vs [1, 14]) halves Engram TFLOPs.
+    shrunk_config = _flash_config(
+        override_model_config=True,
+        base_num_decoder_layers=4,
+        compress_ratios=[0, 0, 2, 2],
+        ds41_kv_source_layers=[2],
+        ds41_index_source_layers=[2],
+        ds41_candidate_source_layer=-1,
+        ds41_engram_layers=[1],
+        per_device_batch_size=1.0,
+        max_target_length=4096,
+    )
+    engram_full_w, engram_full_a = maxtext_utils.calculate_ds41_engram_tflops(config)
+    engram_shrunk_w, engram_shrunk_a = maxtext_utils.calculate_ds41_engram_tflops(shrunk_config)
+    self.assertAlmostEqual(engram_shrunk_w, 0.5 * engram_full_w, places=6)
+    self.assertAlmostEqual(engram_shrunk_a, 0.5 * engram_full_a, places=6)
+
+  def test_missing_ds41_attribute_raises(self):
+    stub = types.SimpleNamespace(
+        per_device_batch_size=1.0,
+        max_target_length=64,
+        num_decoder_layers=4,
+        sliding_window_size=16,
+        compress_ratios=[0, 0, 2, 2],
+    )
+    with self.assertRaises(AttributeError):
+      maxtext_utils.calculate_deepseek41_tflops_training_per_device(stub, 0.0, 0.0)
+
+    stub_no_mhc = types.SimpleNamespace(per_device_batch_size=1.0, max_target_length=64)
+    with self.assertRaises(AttributeError):
+      maxtext_utils.calculate_ds41_engram_tflops(stub_no_mhc)
+
+    stub_no_compress = types.SimpleNamespace(
+        per_device_batch_size=1.0,
+        max_target_length=64,
+        num_decoder_layers=4,
+        sliding_window_size=16,
+    )
+    with self.assertRaises(AttributeError):
+      maxtext_utils.calculate_deepseek41_tflops_training_per_device(stub_no_compress, 0.0, 0.0)
+
+    stub_no_engram = types.SimpleNamespace(
+        use_m3_model=False,
+        num_experts=1,
+        mlp_dim=64,
+        num_decoder_layers=4,
+        attention_type="dot_product",
+        share_kv_projections=False,
+        per_device_batch_size=1.0,
+        max_target_length=64,
+        emb_dim=64,
+        num_query_heads=4,
+        num_kv_heads=1,
+        head_dim=32,
+        vocab_size=128,
+        decoder_block=DecoderBlockType.DEEPSEEK41,
+        sliding_window_size=16,
+        compress_ratios=[0, 0, 2, 2],
+        ds41_kv_source_layers=[2],
+        ds41_index_source_layers=[2],
+        ds41_candidate_source_layer=-1,
+        ds41_candidate_topk_blocks=8,
+        ds41_candidate_block_size=8,
+        q_lora_rank=16,
+        o_groups=2,
+        o_lora_rank=8,
+        mhc_expansion_rate=1,
+        indexer_n_heads=4,
+        indexer_head_dim=16,
+        indexer_topk=4,
+        mtp_num_layers=0,
+        engram_layers=[],
+    )
+    with self.assertRaises(AttributeError):
+      maxtext_utils.calculate_tflops_training_per_device(stub_no_engram, log=False)
+
+
+class MoESowAndRematTest(parameterized.TestCase):
+  """Network-free, torch-free forward+grad check for MoE sow outputs and remat grad parity."""
+
+  _TOKENIZER_KEY = ("__dummy_no_network_tokenizer__", 64)
+
+  @classmethod
+  def setUpClass(cls):
+    super().setUpClass()
+    vocab, compressed_vocab = 256, 64
+    cls._prev_cache_entry = deepseek41._TOKEN_MAP_CACHE.get(cls._TOKENIZER_KEY)  # pylint: disable=protected-access
+    deepseek41._TOKEN_MAP_CACHE[cls._TOKENIZER_KEY] = (  # pylint: disable=protected-access
+        np.arange(vocab, dtype=np.int32) % compressed_vocab,
+        compressed_vocab,
+    )
+
+  @classmethod
+  def tearDownClass(cls):
+    if cls._prev_cache_entry is None:
+      deepseek41._TOKEN_MAP_CACHE.pop(cls._TOKENIZER_KEY, None)  # pylint: disable=protected-access
+    else:
+      deepseek41._TOKEN_MAP_CACHE[cls._TOKENIZER_KEY] = cls._prev_cache_entry  # pylint: disable=protected-access
+    super().tearDownClass()
+
+  def _tiny_config(self, scan_layers, remat_policy, **extra):
+    return _flash_config(
+        model_name="deepseek4.1-flash-mini",
+        override_model_config=True,
+        scan_layers=scan_layers,
+        remat_policy=remat_policy,
+        per_device_batch_size=1.0,
+        max_target_length=16,
+        dtype="float32",
+        weight_dtype="float32",
+        matmul_precision="highest",
+        vocab_size=256,
+        base_emb_dim=32,
+        base_num_query_heads=4,
+        head_dim=16,
+        qk_rope_head_dim=8,
+        q_lora_rank=16,
+        o_groups=2,
+        o_lora_rank=8,
+        base_mlp_dim=16,
+        base_moe_mlp_dim=16,
+        num_experts=4,
+        num_experts_per_tok=2,
+        shared_experts=1,
+        sliding_window_size=8,
+        base_num_decoder_layers=6,
+        compress_ratios=[0, 0, 2, 2, 1, 1],
+        ds41_kv_source_layers=[2, 4],
+        ds41_index_source_layers=[2, 4],
+        ds41_candidate_source_layer=-1,
+        ds41_candidate_topk_blocks=4,
+        ds41_candidate_block_size=4,
+        indexer_n_heads=4,
+        indexer_head_dim=8,
+        indexer_topk=3,
+        ds41_engram_layers=[1],
+        ds41_engram_vocab_size=32,
+        ds41_engram_max_ngram_size=3,
+        ds41_engram_n_heads=2,
+        ds41_engram_head_dim=8,
+        ds41_engram_pad_id=2,
+        ds41_engram_compressed_vocab_size=64,
+        tokenizer_path=self._TOKENIZER_KEY[0],
+        routed_bias=True,
+        routed_bias_update_rate=0.001,
+        load_balance_loss_weight=0.01,
+        sparse_matmul=False,
+        capacity_factor=-1,
+        **extra,
+    )
+
+  def _run_forward_and_grad(self, cfg, reference_state=None, remat_policy_override=None):
+    """Runs one forward+backward step and returns state, loss, sown intermediates, and grads."""
+    mesh = jax.sharding.Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+    model = model_creation_utils.create_model(cfg, mesh=mesh, model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(params=0))
+    if reference_state is not None:
+      nnx.update(model, reference_state)
+    if remat_policy_override is not None:
+      model.decoder.remat_policy_override = remat_policy_override
+    batch = cfg.micro_batch_size_to_train_on
+    seq = cfg.max_target_length
+    tokens = jnp.asarray((np.arange(batch * seq, dtype=np.int32).reshape(batch, seq) * 7 + 3) % cfg.vocab_size)
+    positions = jnp.broadcast_to(jnp.arange(seq, dtype=jnp.int32), (batch, seq))
+    segment_ids = jnp.ones((batch, seq), dtype=jnp.int32)
+    graphdef, params, rest = nnx.split(model, nnx.Param, ...)
+
+    def loss_fn(p, r):
+      m = nnx.merge(graphdef, p, r, copy=True)
+      logits = m(
+          decoder_input_tokens=tokens,
+          decoder_positions=positions,
+          decoder_segment_ids=segment_ids,
+          enable_dropout=False,
+          model_mode=MODEL_MODE_TRAIN,
+      )
+      inter = nnx.to_pure_dict(nnx.state(m, nnx.Intermediate))
+      lb_losses = maxtext_utils.collect_intermediates_by_suffix(inter, "moe_lb_loss")
+      bias_updates = maxtext_utils.collect_intermediates_by_suffix(inter, "moe_bias_updates", ravel=False)
+      ce = jnp.mean(
+          jax.nn.logsumexp(logits[:, :-1], axis=-1)
+          - jnp.take_along_axis(logits[:, :-1], tokens[:, 1:, None], axis=-1)[..., 0]
+      )
+      lb = jnp.mean(jnp.concatenate(lb_losses)) if lb_losses else jnp.array(0.0, dtype=jnp.float32)
+      return ce + lb, (lb_losses, bias_updates)
+
+    with jax.set_mesh(mesh):
+      (loss, (lb_losses, bias_updates)), grads = jax.jit(jax.value_and_grad(loss_fn, has_aux=True))(params, rest)
+    return (
+        nnx.state(model),
+        float(jax.device_get(loss)),
+        [np.asarray(jax.device_get(x)) for x in lb_losses],
+        [np.asarray(jax.device_get(x)) for x in bias_updates],
+        [np.asarray(jax.device_get(g)) for g in jax.tree.leaves(grads)],
+    )
+
+  @parameterized.named_parameters(("scanned", True), ("unscanned", False))
+  def test_moe_lb_loss_and_bias_updates_sown_and_nonzero(self, scan_layers):
+    cfg = self._tiny_config(scan_layers=scan_layers, remat_policy="full")
+    _, loss, lb_losses, bias_updates, grads = self._run_forward_and_grad(cfg)
+    self.assertTrue(np.isfinite(loss))
+    self.assertGreater(len(lb_losses), 0)
+    self.assertGreater(len(bias_updates), 0)
+    self.assertTrue(all(np.all(np.isfinite(x)) for x in lb_losses))
+    self.assertTrue(all(np.all(np.isfinite(x)) for x in bias_updates))
+    self.assertTrue(any(np.any(x != 0.0) for x in lb_losses))
+    self.assertTrue(any(np.any(x != 0.0) for x in bias_updates))
+    self.assertTrue(all(np.all(np.isfinite(g)) for g in grads))
+
+  @parameterized.named_parameters(("scanned", True), ("unscanned", False))
+  def test_remat_grad_parity(self, scan_layers):
+    cfg_none = self._tiny_config(scan_layers=scan_layers, remat_policy="none")
+    ref_state, loss_none, _, _, grads_none = self._run_forward_and_grad(cfg_none)
+
+    for remat_policy, extra in (
+        ("full", {}),
+        ("minimal", {}),
+        ("custom", {"query_proj": "offload"}),
+    ):
+      with self.subTest(remat_policy=remat_policy):
+        cfg = self._tiny_config(scan_layers=scan_layers, remat_policy=remat_policy, **extra)
+        _, loss_remat, _, _, grads_remat = self._run_forward_and_grad(cfg, reference_state=ref_state)
+        self.assertAlmostEqual(loss_remat, loss_none, places=5)
+        self.assertEqual(len(grads_remat), len(grads_none))
+        for g_remat, g_none in zip(grads_remat, grads_none):
+          np.testing.assert_allclose(g_remat, g_none, rtol=1e-5, atol=1e-5)
+
+  @staticmethod
+  def _collect_checkpoint_policies(jaxpr):
+    """Collects `policy` values of all `jax.checkpoint` equations in `jaxpr`."""
+    policies = []
+    for eqn in jaxpr.eqns:
+      if eqn.primitive.name in ("remat2", "checkpoint"):
+        policies.append(eqn.params.get("policy"))
+      for param in eqn.params.values():
+        for sub in param if isinstance(param, (list, tuple)) else (param,):
+          if hasattr(sub, "eqns"):
+            policies.extend(MoESowAndRematTest._collect_checkpoint_policies(sub))
+          elif hasattr(getattr(sub, "jaxpr", None), "eqns"):
+            policies.extend(MoESowAndRematTest._collect_checkpoint_policies(sub.jaxpr))
+    return policies
+
+  @parameterized.named_parameters(("scanned", True), ("unscanned", False))
+  def test_remat_policy_override(self, scan_layers):
+    cfg_none = self._tiny_config(scan_layers=scan_layers, remat_policy="none")
+    mesh = jax.sharding.Mesh(maxtext_utils.create_device_mesh(cfg_none), cfg_none.mesh_axes)
+    model = model_creation_utils.create_model(cfg_none, mesh=mesh, model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(params=0))
+    batch = cfg_none.micro_batch_size_to_train_on
+    seq = cfg_none.max_target_length
+    tokens = jnp.zeros((batch, seq), dtype=jnp.int32)
+    positions = jnp.broadcast_to(jnp.arange(seq, dtype=jnp.int32), (batch, seq))
+    segment_ids = jnp.ones((batch, seq), dtype=jnp.int32)
+
+    def policies_for(override):
+      model.decoder.remat_policy_override = override
+      gdef, state = nnx.split(model)
+      with jax.set_mesh(mesh):
+        jaxpr = jax.make_jaxpr(
+            lambda s: nnx.merge(gdef, s)(
+                decoder_input_tokens=tokens,
+                decoder_positions=positions,
+                decoder_segment_ids=segment_ids,
+                enable_dropout=False,
+                model_mode=MODEL_MODE_TRAIN,
+            )
+        )(state).jaxpr
+      return self._collect_checkpoint_policies(jaxpr)
+
+    self.assertEqual(policies_for(None), [])
+    full_policies = policies_for("full")
+    self.assertGreater(len(full_policies), 0)
+    self.assertTrue(all(p is None for p in full_policies))
+    minimal_policies = policies_for("minimal")
+    self.assertGreater(len(minimal_policies), 0)
+    self.assertTrue(all(p is not None for p in minimal_policies))
+
+    ref_state, loss_none, _, _, grads_none = self._run_forward_and_grad(cfg_none)
+    _, loss_ovr, _, _, grads_ovr = self._run_forward_and_grad(
+        cfg_none, reference_state=ref_state, remat_policy_override="full"
+    )
+    self.assertAlmostEqual(loss_ovr, loss_none, places=5)
+    for g_ovr, g_none in zip(grads_ovr, grads_none):
+      np.testing.assert_allclose(g_ovr, g_none, rtol=1e-5, atol=1e-5)
+
+
+class PureJaxTrainingFixesTest(unittest.TestCase):
+  """Pure-JAX verification of DeepSeek-V4.1 training fixes (runs on all CI environments without PyTorch)."""
+
+  def test_scatter_bool_matches_3d_scatter_max_and_vjp(self):
+    scores = jax.random.normal(jax.random.PRNGKey(0), (2, 16, 12))
+    top_vals, top_idx = jax.lax.top_k(scores, 4)
+    vals = top_vals > 0.0
+
+    # Reference 3D advanced scatter-max implementation:
+    bi = jnp.arange(2)[:, None, None]
+    si = jnp.arange(16)[None, :, None]
+    expected = jnp.zeros((2, 16, 12), dtype=jnp.bool_).at[bi, si, top_idx].max(vals)
+
+    got, vjp_fn = jax.vjp(
+        lambda idx, v: attention_deepseek41._scatter_bool(idx, v, 12), top_idx, vals  # pylint: disable=protected-access
+    )
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
+    d_idx, d_vals = vjp_fn(jnp.zeros_like(got))
+    self.assertEqual(d_idx.dtype, jax.dtypes.float0)
+    self.assertEqual(d_vals.dtype, jax.dtypes.float0)
+
+  def test_sharded_row_lookup_forward_and_grads_match_take(self):
+    devs = jax.devices()
+    mesh = jax.sharding.Mesh(np.array(devs).reshape(len(devs), 1), ("fsdp", "expert"))
+    rules = (("embed", "fsdp"), ("activation_batch", "fsdp"))
+    head_dim = 8
+
+    # Exercise default `capacity_factor=2.0` across small-t (cap == t), moderate-t (cap < t on multi-device meshes),
+    # and non-divisible single-prompt batch shapes that previously overflowed without statistical tail slack.
+    cases = [
+        (len(devs), 2, 4, 56, 64),
+        (len(devs), 4, 12, 500, 512),
+        (len(devs), 8, 12, 500, 512),
+        (1, 1, 24, 500, 512),
+    ]
+    with jax.set_mesh(mesh):
+      for idx, (batch, seq, cols, num_real_rows, padded_rows) in enumerate(cases):
+        table_init = jax.random.normal(jax.random.PRNGKey(10 + idx), (padded_rows, head_dim), dtype=jnp.float32)
+        raw_ids = jax.random.randint(jax.random.PRNGKey(20 + idx), (batch, seq, cols), 0, num_real_rows)
+        cotangent = jax.random.normal(jax.random.PRNGKey(30 + idx), (batch, seq, cols, head_dim), dtype=jnp.float32)
+        ref_out, ref_grad = jax.value_and_grad(lambda t, ids=raw_ids, c=cotangent: jnp.sum(jnp.take(t, ids, axis=0) * c))(
+            table_init
+        )
+        methods = ("all_to_all", "psum_scatter", "gather") if batch == len(devs) else ("all_to_all",)
+        for method in methods:
+          got_val, got_grad = jax.value_and_grad(
+              lambda t, m=method, ids=raw_ids, c=cotangent, nr=num_real_rows: jnp.sum(
+                  engram_deepseek41.sharded_row_lookup(
+                      t,
+                      ids,
+                      mesh=mesh,
+                      rules=rules,
+                      out_dtype=jnp.float32,
+                      method=m,
+                      capacity_factor=2.0,
+                      seq_chunk=3,
+                      num_rows=nr,
+                  )
+                  * c
+              )
+          )(table_init)
+          self.assertAlmostEqual(float(got_val), float(ref_out), delta=1e-4)
+          np.testing.assert_allclose(np.asarray(got_grad), np.asarray(ref_grad), rtol=1e-5, atol=1e-5)
+
+  def test_hc_pre_unrolled_sum_matches_reduce_and_grads(self):
+    h_f32 = jax.random.normal(jax.random.PRNGKey(4), (2, 12, 4, 16), dtype=jnp.float32)
+    mix = jax.random.normal(jax.random.PRNGKey(5), (2, 12, 4), dtype=jnp.float32)
+    cot = jax.random.normal(jax.random.PRNGKey(6), (2, 12, 16), dtype=jnp.float32)
+
+    for dtype in (jnp.float32, jnp.bfloat16):
+      h = h_f32.astype(dtype)
+      ref_val, (ref_dh, ref_dmix) = jax.value_and_grad(
+          lambda h_in, m_in: jnp.sum(
+              jnp.sum(m_in[..., None] * h_in.astype(jnp.float32), axis=2).astype(h_in.dtype) * cot.astype(h_in.dtype)
+          ),
+          argnums=(0, 1),
+      )(h, mix)
+      got_val, (got_dh, got_dmix) = jax.value_and_grad(
+          lambda h_in, m_in: jnp.sum(deepseek41.DeepSeek41DecoderLayer.hc_pre(h_in, m_in) * cot.astype(h_in.dtype)),
+          argnums=(0, 1),
+      )(h, mix)
+      np.testing.assert_allclose(np.asarray(got_val), np.asarray(ref_val), rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(np.asarray(got_dh), np.asarray(ref_dh), rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(np.asarray(got_dmix), np.asarray(ref_dmix), rtol=1e-5, atol=1e-5)
+
+  def test_chunked_attention_matches_dense_sink_attention_and_grads(self):
+    b, h, d, window_size, c_len = 2, 4, 8, 4, 6
+    attend = functools.partial(
+        attention_deepseek41._sink_attention,  # pylint: disable=protected-access
+        softmax_scale=d**-0.5,
+        precision=jax.lax.Precision.HIGHEST,
+        out_dtype=jnp.float32,
+    )
+    dummy = type("_DummyAttn", (), {"window_size": window_size})()
+
+    for s, chunk in ((16, 4), (19, 8)):
+      q = jax.random.normal(jax.random.PRNGKey(7 + s), (b, s, h, d), dtype=jnp.float32)
+      kv = jax.random.normal(jax.random.PRNGKey(8 + s), (b, s, d), dtype=jnp.float32)
+      compress_kv = jax.random.normal(jax.random.PRNGKey(9 + s), (b, c_len, d), dtype=jnp.float32)
+      sinks = jax.random.normal(jax.random.PRNGKey(10 + s), (h,), dtype=jnp.float32)
+      cot = jax.random.normal(jax.random.PRNGKey(11 + s), (b, s, h, d), dtype=jnp.float32)
+      positions = jnp.broadcast_to(jnp.arange(s, dtype=jnp.int32), (b, s))
+      topk_mask = jax.random.uniform(jax.random.PRNGKey(12 + s), (b, s, c_len)) > 0.4
+
+      for use_compressed in (False, True):
+        c_kv = compress_kv if use_compressed else None
+        t_mask = topk_mask if use_compressed else None
+
+        def dense_loss(q_in, kv_in, ckv_in, s_in, pos=positions, cot_in=cot, tm=t_mask):
+          delta = pos[:, :, None] - pos[:, None, :]
+          mask = (delta >= 0) & (delta < window_size)
+          keys = kv_in
+          if ckv_in is not None:
+            keys = jnp.concatenate([kv_in, ckv_in], axis=1)
+            mask = jnp.concatenate([mask, tm], axis=-1)
+          return jnp.sum(attend(q_in, keys, mask, s_in) * cot_in)
+
+        def chunked_loss(q_in, kv_in, ckv_in, s_in, pos=positions, cot_in=cot, tm=t_mask, ch=chunk):
+          out = attention_deepseek41.DeepSeek41Attention._chunked_attention(  # pylint: disable=protected-access
+              dummy, q_in, kv_in, ckv_in, tm, pos, s_in, attend, ch
+          )
+          return jnp.sum(out * cot_in)
+
+        ref_val, ref_grads = jax.value_and_grad(dense_loss, argnums=(0, 1, 3))(q, kv, c_kv, sinks)
+        got_val, got_grads = jax.value_and_grad(chunked_loss, argnums=(0, 1, 3))(q, kv, c_kv, sinks)
+        self.assertAlmostEqual(float(got_val), float(ref_val), delta=1e-4)
+        for g_got, g_ref in zip(got_grads, ref_grads):
+          np.testing.assert_allclose(np.asarray(g_got), np.asarray(g_ref), rtol=1e-5, atol=1e-5)
 
 
 if __name__ == "__main__":
