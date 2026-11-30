@@ -31,7 +31,9 @@ import jax
 import jax.numpy as jnp
 from maxtext.common import common_types
 from maxtext.configs import pyconfig
+from maxtext.layers import initializers
 from maxtext.layers import moe as moe_lib
+from maxtext.layers import quantizations
 from maxtext.utils import maxtext_utils
 from maxtext.utils import maxtext_utils_nnx
 from maxtext.utils import model_creation_utils
@@ -453,6 +455,73 @@ class DeepSeekLayerwiseQuantizationTest(absltest.TestCase):
           rtol=1e-2,
           atol=1e-2,
       )
+
+  def test_routed_moe_aqt_preinit_prefused_and_capacity_factor(self):
+    """Covers RoutedMoE AQT pre-init with prefused weights and capacity_factor > 0."""
+    base_yml = os.path.join(MAXTEXT_PKG_DIR, "configs", "base.yml")
+    base_args = [
+        sys.argv[0],
+        base_yml,
+        "model_name=deepseek2-16b",
+        "override_model_config=true",
+        "base_emb_dim=8",
+        "base_mlp_dim=16",
+        "base_moe_mlp_dim=8",
+        "num_experts=4",
+        "num_experts_per_tok=2",
+        "quantization=int8",
+        "sparse_matmul=false",
+        "enable_checkpointing=false",
+        "skip_jax_distributed_system=true",
+    ]
+    x = jnp.ones((1, 2, 8), dtype=jnp.float32)
+
+    # 1. prefuse_moe_weights=True in convert and serve modes.
+    cfg_prefused = pyconfig.initialize(base_args + ["prefuse_moe_weights=true"])
+    mesh = maxtext_utils.get_mesh_from_config(cfg_prefused)
+    for mode_str in ("convert", "serve"):
+      quant = quantizations.configure_quantization(cfg_prefused, mode_str)
+      with mesh, logical_axis_rules(cfg_prefused.logical_axis_rules):
+        layer = moe_lib.RoutedMoE(
+            config=cfg_prefused,
+            num_experts=cfg_prefused.num_experts,
+            num_experts_per_tok=cfg_prefused.num_experts_per_tok,
+            mesh=mesh,
+            kernel_init=initializers.nd_dense_init(1.0, "fan_in", "truncated_normal"),
+            kernel_axes=("embed", None),
+            intermediate_dim=cfg_prefused.moe_mlp_dim,
+            dtype=cfg_prefused.dtype,
+            weight_dtype=cfg_prefused.weight_dtype,
+            quant=quant,
+            rngs=maxtext_utils_nnx.create_nnx_rngs(cfg_prefused, rng_key=jax.random.PRNGKey(0)),
+        )
+        for name in ("quant_einsum_wi_0", "quant_einsum_wi_1", "quant_einsum_wo"):
+          self.assertTrue(hasattr(layer, name))
+        out, _, _ = layer(x)
+        self.assertEqual(out.shape, x.shape)
+
+    # 2. capacity_factor > 0 in train (registers dispatch/combine) and inference modes.
+    for call_mode, expect_dispatch in (("train", True), ("inference", False)):
+      cfg_cap = pyconfig.initialize(base_args + ["capacity_factor=1.0", f"model_call_mode={call_mode}"])
+      quant = quantizations.configure_quantization(cfg_cap, "train")
+      with mesh, logical_axis_rules(cfg_cap.logical_axis_rules):
+        layer = moe_lib.RoutedMoE(
+            config=cfg_cap,
+            num_experts=cfg_cap.num_experts,
+            num_experts_per_tok=cfg_cap.num_experts_per_tok,
+            mesh=mesh,
+            kernel_init=initializers.nd_dense_init(1.0, "fan_in", "truncated_normal"),
+            kernel_axes=("embed", None),
+            intermediate_dim=cfg_cap.moe_mlp_dim,
+            dtype=cfg_cap.dtype,
+            weight_dtype=cfg_cap.weight_dtype,
+            quant=quant,
+            rngs=maxtext_utils_nnx.create_nnx_rngs(cfg_cap, rng_key=jax.random.PRNGKey(0)),
+        )
+      for name in ("quant_einsum_wi_0", "quant_einsum_wi_1", "quant_einsum_wo"):
+        self.assertTrue(hasattr(layer, name))
+      self.assertEqual(hasattr(layer, "quant_einsum_dispatch"), expect_dispatch)
+      self.assertEqual(hasattr(layer, "quant_einsum_combine"), expect_dispatch)
 
 
 if __name__ == "__main__":

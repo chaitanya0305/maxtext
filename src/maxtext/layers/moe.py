@@ -2478,10 +2478,22 @@ class RoutedMoE(nnx.Module):
             dummy_in = jnp.zeros((1, 1, self.moe_expert_input_dim), dtype=self.dtype)
             dummy_mask = jnp.zeros((1, 1, num_experts, 1), dtype=self.dtype)
             quantizations.init_einsum_in_nnx(
-                self, DISPATCH, self.quant.einsum(mesh_axes=mask_axes), "BSM,BSEC -> EBCM", dummy_in, dummy_mask
+                self,
+                DISPATCH,
+                self.quant.einsum(mesh_axes=mask_axes),
+                "BSM,BSEC -> EBCM",
+                dummy_in,
+                dummy_mask,
+                quant=self.quant,
             )
             quantizations.init_einsum_in_nnx(
-                self, COMBINE, self.quant.einsum(mesh_axes=mask_axes), "EBCM,BSEC -> BSM", dummy_x, dummy_mask
+                self,
+                COMBINE,
+                self.quant.einsum(mesh_axes=mask_axes),
+                "EBCM,BSEC -> BSM",
+                dummy_x,
+                dummy_mask,
+                quant=self.quant,
             )
       else:
         wi_axes = self.wi_kernel_axes
@@ -2490,9 +2502,15 @@ class RoutedMoE(nnx.Module):
         dummy_x = jnp.zeros((1, 1, self.moe_expert_input_dim), dtype=self.dtype)
         dummy_h = jnp.zeros((1, 1, num_experts, moe_intermediate_dim), dtype=self.dtype)
 
-      quantizations.init_einsum_in_nnx(self, WI_0, self.quant.einsum(mesh_axes=wi_axes), up_eqn, dummy_x, w0_sample)
-      quantizations.init_einsum_in_nnx(self, WI_1, self.quant.einsum(mesh_axes=wi_axes), up_eqn, dummy_x, w1_sample)
-      quantizations.init_einsum_in_nnx(self, WO, self.quant.einsum(mesh_axes=wo_axes), down_eqn, dummy_h, wo_sample)
+      quantizations.init_einsum_in_nnx(
+          self, WI_0, self.quant.einsum(mesh_axes=wi_axes), up_eqn, dummy_x, w0_sample, quant=self.quant
+      )
+      quantizations.init_einsum_in_nnx(
+          self, WI_1, self.quant.einsum(mesh_axes=wi_axes), up_eqn, dummy_x, w1_sample, quant=self.quant
+      )
+      quantizations.init_einsum_in_nnx(
+          self, WO, self.quant.einsum(mesh_axes=wo_axes), down_eqn, dummy_h, wo_sample, quant=self.quant
+      )
 
   def _maybe_shard_with_logical(self, inputs, logical_name):
     return maybe_shard_with_logical(
@@ -6970,7 +6988,7 @@ class RoutedMoE(nnx.Module):
             )
           return self.quant_einsums[op_id](*args)
         einsum = self.quant.einsum(mesh_axes=rhs_mesh_axes)  # pytype: disable=attribute-error
-        return quantizations.apply_einsum_in_nnx(self, op_id, einsum, ["aqt"], *args)
+        return quantizations.apply_einsum_in_nnx(self, op_id, einsum, ["aqt"], *args, quant=self.quant)
 
       einsum_op = quant_einsum
     else:
