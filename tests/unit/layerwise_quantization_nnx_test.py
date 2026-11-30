@@ -469,6 +469,9 @@ class DeepSeekLayerwiseQuantizationTest(absltest.TestCase):
         "base_moe_mlp_dim=8",
         "num_experts=4",
         "num_experts_per_tok=2",
+        "ici_fsdp_parallelism=1",
+        "ici_autoregressive_parallelism=1",
+        "ici_tensor_parallelism=-1",
         "quantization=int8",
         "sparse_matmul=false",
         "enable_checkpointing=false",
@@ -479,6 +482,7 @@ class DeepSeekLayerwiseQuantizationTest(absltest.TestCase):
     # 1. prefuse_moe_weights=True in convert and serve modes.
     cfg_prefused = pyconfig.initialize(base_args + ["prefuse_moe_weights=true"])
     mesh = maxtext_utils.get_mesh_from_config(cfg_prefused)
+    run_layer = nnx.jit(lambda m, inp: m(inp))
     for mode_str in ("convert", "serve"):
       quant = quantizations.configure_quantization(cfg_prefused, mode_str)
       with mesh, logical_axis_rules(cfg_prefused.logical_axis_rules):
@@ -497,7 +501,7 @@ class DeepSeekLayerwiseQuantizationTest(absltest.TestCase):
         )
         for name in ("quant_einsum_wi_0", "quant_einsum_wi_1", "quant_einsum_wo"):
           self.assertTrue(hasattr(layer, name))
-        out, _, _ = layer(x)
+        out, _, _ = run_layer(layer, x)
         self.assertEqual(out.shape, x.shape)
 
     # 2. capacity_factor > 0 in train (registers dispatch/combine) and inference modes.
