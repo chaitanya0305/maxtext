@@ -294,7 +294,9 @@ class LayerwiseQuantization:
         continue
       src_val = src_flat[path].get_value()
       dst_val = dst_var.get_value()
-      if hasattr(dst_val, "shape") and hasattr(src_val, "shape") and dst_val.shape == src_val.shape:
+      if hasattr(dst_val, "shape") and hasattr(src_val, "shape"):
+        if dst_val.shape != src_val.shape:
+          raise ValueError(f"Shape mismatch copying {path}: src {src_val.shape} vs dst {dst_val.shape}")
         dst_var.set_value(src_val)
     nnx.update(dst_model, dst_state)
 

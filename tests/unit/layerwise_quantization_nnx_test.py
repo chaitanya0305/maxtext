@@ -504,10 +504,15 @@ class DeepSeekLayerwiseQuantizationTest(absltest.TestCase):
         out, _, _ = run_layer(layer, x)
         self.assertEqual(out.shape, x.shape)
 
-    # 2. capacity_factor > 0 in train (registers dispatch/combine) and inference modes.
-    for call_mode, expect_dispatch in (("train", True), ("inference", False)):
+    # 2. capacity_factor > 0 in train, inference, convert, and serve modes.
+    for call_mode, quant_mode_str, expect_dispatch, run_forward in (
+        ("train", "train", True, False),
+        ("inference", "train", False, False),
+        ("train", "convert", False, True),
+        ("train", "serve", False, True),
+    ):
       cfg_cap = pyconfig.initialize(base_args + ["capacity_factor=1.0", f"model_call_mode={call_mode}"])
-      quant = quantizations.configure_quantization(cfg_cap, "train")
+      quant = quantizations.configure_quantization(cfg_cap, quant_mode_str)
       with mesh, logical_axis_rules(cfg_cap.logical_axis_rules):
         layer = moe_lib.RoutedMoE(
             config=cfg_cap,
@@ -522,10 +527,71 @@ class DeepSeekLayerwiseQuantizationTest(absltest.TestCase):
             quant=quant,
             rngs=maxtext_utils_nnx.create_nnx_rngs(cfg_cap, rng_key=jax.random.PRNGKey(0)),
         )
-      for name in ("quant_einsum_wi_0", "quant_einsum_wi_1", "quant_einsum_wo"):
-        self.assertTrue(hasattr(layer, name))
-      self.assertEqual(hasattr(layer, "quant_einsum_dispatch"), expect_dispatch)
-      self.assertEqual(hasattr(layer, "quant_einsum_combine"), expect_dispatch)
+        for name in ("quant_einsum_wi_0", "quant_einsum_wi_1", "quant_einsum_wo"):
+          self.assertTrue(hasattr(layer, name))
+        self.assertEqual(hasattr(layer, "quant_einsum_dispatch"), expect_dispatch)
+        self.assertEqual(hasattr(layer, "quant_einsum_combine"), expect_dispatch)
+        if run_forward:
+          out, _, _ = run_layer(layer, x)
+          self.assertEqual(out.shape, x.shape)
+          self.assertFalse(hasattr(layer, "quant_einsum_dispatch"))
+          self.assertFalse(hasattr(layer, "quant_einsum_combine"))
+
+  def test_routed_moe_fuse_expert_scales_raises_in_serve_mode(self):
+    """Gemma4 RoutedMoE with fuse_expert_scales=True must fail loudly in serve mode."""
+    base_yml = os.path.join(MAXTEXT_PKG_DIR, "configs", "base.yml")
+    cfg = pyconfig.initialize(
+        [
+            sys.argv[0],
+            base_yml,
+            "model_name=gemma4-26b",
+            "override_model_config=true",
+            "base_emb_dim=8",
+            "base_mlp_dim=16",
+            "base_moe_mlp_dim=8",
+            "num_experts=4",
+            "num_experts_per_tok=2",
+            "ici_fsdp_parallelism=1",
+            "ici_autoregressive_parallelism=1",
+            "ici_tensor_parallelism=-1",
+            "quantization=int8",
+            "sparse_matmul=false",
+            "model_call_mode=inference",
+            "fuse_expert_scales=true",
+            "enable_checkpointing=false",
+            "skip_jax_distributed_system=true",
+        ]
+    )
+    mesh = maxtext_utils.get_mesh_from_config(cfg)
+    quant = quantizations.configure_quantization(cfg, "serve")
+    with mesh, logical_axis_rules(cfg.logical_axis_rules):
+      with self.assertRaisesRegex(ValueError, "fuse_expert_scales=True"):
+        moe_lib.RoutedMoE(
+            config=cfg,
+            num_experts=cfg.num_experts,
+            num_experts_per_tok=cfg.num_experts_per_tok,
+            mesh=mesh,
+            kernel_init=initializers.nd_dense_init(1.0, "fan_in", "truncated_normal"),
+            kernel_axes=("embed", None),
+            intermediate_dim=cfg.moe_mlp_dim,
+            dtype=cfg.dtype,
+            weight_dtype=cfg.weight_dtype,
+            quant=quant,
+            rngs=maxtext_utils_nnx.create_nnx_rngs(cfg, rng_key=jax.random.PRNGKey(0)),
+        )
+
+  def test_copy_kernel_leaves_raises_on_shape_mismatch(self):
+    """_copy_kernel_leaves_ raises ValueError on mismatched parameter shapes."""
+
+    class _Dummy(nnx.Module):
+
+      def __init__(self, shape):
+        self.kernel = nnx.Param(jnp.zeros(shape, dtype=jnp.float32))
+
+    src = _Dummy((2, 3))
+    dst = _Dummy((2, 4))
+    with self.assertRaisesRegex(ValueError, "Shape mismatch copying"):
+      LayerwiseQuantization._copy_kernel_leaves_(dst, src)  # pylint: disable=protected-access
 
 
 if __name__ == "__main__":

@@ -2428,10 +2428,11 @@ class RoutedMoE(nnx.Module):
     # Scale the output projection ahead of time during inference for higher generation throughput.
     if (
         self.per_expert_scale is not None
-        and not quantizations.in_serve_mode(self.quant)
         and self.config.model_call_mode == "inference"
         and self.config.fuse_expert_scales
     ):
+      if quantizations.in_serve_mode(self.quant):
+        raise ValueError("fuse_expert_scales=True is not supported with serve-mode quantization.")
       self.wo.value = self.wo.value * self.per_expert_scale.value[:, None, None]
 
     # Pre-initialize bridged AqtEinsum wrappers on the dense_matmul path so
@@ -6968,7 +6969,11 @@ class RoutedMoE(nnx.Module):
     # the check is to prevent aqteinsum as einsum op for dispatch and combine
     # einsums in ase when capacity_factor > 0
     # this is necessary to load pre-quantized weights in case of inference
-    if self.config.model_call_mode == "inference" and einsum_name in (
+    if (
+        self.config.model_call_mode == "inference"
+        or quantizations.in_convert_mode(self.quant)
+        or quantizations.in_serve_mode(self.quant)
+    ) and einsum_name in (
         DISPATCH,
         COMBINE,
     ):
