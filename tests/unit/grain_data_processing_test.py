@@ -1484,5 +1484,51 @@ class GrainMixtureReadOptionsBudgetTest(parameterized.TestCase):
         grain_data_processing._parse_arrayrecord_patterns(bad)  # pylint: disable=protected-access
 
 
+
+class GrainMixtureConfigFromCloudStorageTest(unittest.TestCase):
+  """A gs:// `grain_train_mixture_config_path` is read from Cloud Storage; a local path is opened as before."""
+
+  _MIXTURE = {"a": {"path": "gs://bucket/a*", "weight": 0.25}, "b": {"path": "gs://bucket/b*", "weight": 0.75}}
+  _PARSED = (["a", "b"], ["gs://bucket/a*", "gs://bucket/b*"], [0.25, 0.75])
+
+  def _read_gcs(self, return_value=None):
+    raw = json.dumps(self._MIXTURE).encode("utf-8") if return_value is None else return_value
+    return mock.patch.object(grain_data_processing.gcs_utils, "read_bytes_from_gcs", return_value=raw)
+
+  def test_reads_gs_mixture_config_from_cloud_storage(self):
+    with self._read_gcs() as read:
+      parsed = grain_data_processing._parse_arrayrecord_patterns("", "gs://bucket/mix.json")  # pylint: disable=protected-access
+    read.assert_called_once_with("gs://bucket/mix.json")
+    self.assertEqual(parsed, self._PARSED)
+
+  def test_unreadable_gs_mixture_config_raises(self):
+    with mock.patch.object(grain_data_processing.gcs_utils, "read_bytes_from_gcs", return_value=None):
+      with self.assertRaisesRegex(FileNotFoundError, "gs://bucket/missing.json"):
+        grain_data_processing._parse_arrayrecord_patterns("", "gs://bucket/missing.json")  # pylint: disable=protected-access
+
+  def test_local_mixture_config_is_opened_as_before(self):
+    with tempfile.TemporaryDirectory() as tmpdir:
+      path = os.path.join(tmpdir, "mix.json")
+      with open(path, "w", encoding="utf-8") as f:
+        json.dump(self._MIXTURE, f)
+      with self._read_gcs() as read:
+        parsed = grain_data_processing._parse_arrayrecord_patterns("", path)  # pylint: disable=protected-access
+    read.assert_not_called()
+    self.assertEqual(parsed, self._PARSED)
+
+  def test_colocated_loader_counts_shards_of_a_gs_mixture_config(self):
+    loader = grain_data_processing._ColocatedArrayRecordDatasetLoader(  # pylint: disable=protected-access
+        lambda **kwargs: kwargs, "", mixture_config_path="gs://bucket/mix.json"
+    )
+    with (
+        self._read_gcs(),
+        mock.patch.object(
+            grain_data_processing, "_find_arrayrecord_files", side_effect=lambda pattern, **_: (f"{pattern}-0",)
+        ),
+        mock.patch.object(grain_data_processing, "_count_arrayrecord_file", return_value=5),
+    ):
+      num_files, num_patterns, _, counts = loader.count_local_shards(0, 1)
+    self.assertEqual((num_files, num_patterns, counts), (2, 2, [5, 5]))
+
 if __name__ == "__main__":
   absltest.main()

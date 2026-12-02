@@ -117,11 +117,25 @@ class _FileInstruction:
   examples_in_shard: int
 
 
+def _load_mixture_config(mixture_config_path):
+  """Loads the ArrayRecord mixture JSON from a local path or a gs:// path.
+
+  Every data-loading host reads this file, including colocated Python hosts under Pathways, which may have no Cloud
+  Storage FUSE mount, so a gs:// path is read from Cloud Storage directly.
+  """
+  if mixture_config_path.startswith("gs://"):
+    raw = gcs_utils.read_bytes_from_gcs(mixture_config_path)
+    if raw is None:
+      raise FileNotFoundError(f"Could not read the grain mixture config {mixture_config_path} from Cloud Storage.")
+    return json.loads(raw)
+  with open(mixture_config_path, "r", encoding="utf-8") as f:
+    return json.load(f)
+
+
 def _parse_arrayrecord_patterns(data_file_pattern, mixture_config_path=None):
   """Parses ArrayRecord dataset names, file patterns, and mixture weights."""
   if mixture_config_path:
-    with open(mixture_config_path, "r", encoding="utf-8") as f:
-      mixture_config = json.load(f)
+    mixture_config = _load_mixture_config(mixture_config_path)
     names = list(mixture_config.keys())
     patterns = [component["path"] for component in mixture_config.values()]
     weights = [float(component["weight"]) for component in mixture_config.values()]
