@@ -51,6 +51,48 @@ _PATHWAYS_PERSISTENCE_HANDLERS = ("CloudPathwaysArrayHandler",)
 # The mount table consulted to tell a shared FUSE mount from a node-local directory.
 _MOUNTS_FILE = "/proc/mounts"
 
+# Exclude transient runtime variables; negative filtering retains persistent non-Param state (e.g. MoE bias, AQT quant).
+_TRANSIENT_MODEL_VAR_TYPES = (nnx.RngState, nnx.Cache, nnx.Intermediate, nnx.BatchStat)
+_PERSISTENT_MODEL_STATE = nnx.Not(_TRANSIENT_MODEL_VAR_TYPES)
+
+
+def _str_keypath(keypath: tuple[Any, ...]) -> tuple[str, ...]:
+  """Converts a JAX keypath into string key names matching Orbax PyTree metadata."""
+  parts: list[str] = []
+  for key in keypath:
+    if isinstance(key, jax.tree_util.DictKey):
+      parts.append(str(key.key))
+    elif isinstance(key, jax.tree_util.SequenceKey):
+      parts.append(str(key.idx))
+    elif isinstance(key, jax.tree_util.GetAttrKey):
+      parts.append(key.name)
+    elif isinstance(key, jax.tree_util.FlattenedIndexKey):
+      parts.append(str(key.key))
+    else:
+      parts.append(str(key))
+  return tuple(parts)
+
+
+def _model_restore_target(model: nnx.Module, saved_model_params: Any) -> nnx.State:
+  """Builds the model restore target, skipping any on-disk transient leaves with placeholders."""
+  persistent_state, transient_state = nnx.state(model, _PERSISTENT_MODEL_STATE, ...)
+  if not saved_model_params or not transient_state:
+    return persistent_state
+
+  saved_paths = {
+      _str_keypath(kp)
+      for kp, _ in jax.tree_util.tree_flatten_with_path(saved_model_params, is_leaf=lambda x: x is None)[0]
+  }
+  legacy_items = []
+  for var_path, var in nnx.to_flat_state(transient_state):
+    prefix = tuple(str(part) for part in var_path)
+    var_leaves = jax.tree_util.tree_flatten_with_path(var, is_leaf=lambda x: x is None)[0]
+    if var_leaves and all(prefix + _str_keypath(kp) in saved_paths for kp, _ in var_leaves):
+      legacy_items.append((var_path, jax.tree.map(lambda _: ocp.PLACEHOLDER, var)))
+  if not legacy_items:
+    return persistent_state
+  return nnx.merge_state(persistent_state, nnx.from_flat_state(legacy_items))
+
 
 class PathwaysCheckpointingUnavailableError(RuntimeError):
   """Pathways persistence or colocated Python checkpointing was requested but is not available."""
@@ -356,7 +398,7 @@ class CheckpointManager:
       logging.info("Checkpoint already saved at step %d, skipping save.", step)
       return False
 
-    params = nnx.state(checkpoint_state.model)
+    params = nnx.state(checkpoint_state.model, _PERSISTENT_MODEL_STATE)
     jax.block_until_ready(params)
     checkpointables: dict[str, Any] = {"model_params": params}
     if checkpoint_state.optimizer is not None:
@@ -427,7 +469,9 @@ class CheckpointManager:
       )
 
     # Each target leaf carries the shape, dtype and sharding the restored array is placed with.
-    abstract_checkpointables: dict[str, Any] = {"model_params": nnx.state(checkpoint_state.model)}
+    abstract_checkpointables: dict[str, Any] = {
+        "model_params": _model_restore_target(checkpoint_state.model, saved_checkpointables.get("model_params"))
+    }
     if checkpoint_state.optimizer is not None:
       optimizer_state = nnx.state(checkpoint_state.optimizer, nnx.optimizer.OptState)
 
@@ -456,7 +500,10 @@ class CheckpointManager:
           f"fresh run over it. {type(e).__name__}: {e}"
       ) from e
 
-    nnx.update(checkpoint_state.model, restored_items["model_params"])
+    nnx.update(
+        checkpoint_state.model,
+        nnx.filter_state(restored_items["model_params"], _PERSISTENT_MODEL_STATE),
+    )
     if checkpoint_state.optimizer is not None:
       nnx.update(checkpoint_state.optimizer, restored_items["optimizer_state"])
 

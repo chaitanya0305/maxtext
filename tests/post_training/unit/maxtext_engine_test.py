@@ -1412,6 +1412,154 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     self.assertEqual([c.step for c in t._checkpoint_manager._checkpoint_manager.checkpoints], [3, 100])
     t._checkpoint_manager.close()
 
+  def _make_mixed_checkpoint_model(
+      self,
+      *,
+      weight_scale: float,
+      seed_offset: int,
+      include_cache: bool = True,
+      include_intermediate: bool = True,
+      extra_param: bool = False,
+  ) -> nnx.Module:
+    """Builds a model with persistent (Param + custom Variable) and transient NNX state leaves."""
+
+    class _PersistentAuxVar(nnx.Variable):
+      pass
+
+    class _IndexedLayer(nnx.Module):
+
+      def __init__(self, scale: jax.Array, offset: int):
+        self.scale = nnx.Param(scale)
+        self.rngs = nnx.Rngs(aqt=offset, dropout=offset + 1, params=offset + 2)
+
+    class _MixedStateModel(nnx.Module):
+
+      def __init__(self):
+        self.weights = nnx.Param(jnp.array([[1.5, -2.0, 3.25], [4.0, 5.5, -6.0]], dtype=jnp.float32) * weight_scale)
+        self.aux_bias = _PersistentAuxVar(jnp.array([0.25, -0.5, 0.75], dtype=jnp.float32) * weight_scale)
+        self.layers = nnx.List([_IndexedLayer(jnp.array([2.5, -1.25], dtype=jnp.float32) * weight_scale, seed_offset)])
+        self.rngs = nnx.Rngs(aqt=seed_offset + 10, dropout=seed_offset + 11, params=seed_offset + 12)
+        self.calls = nnx.BatchStat(jnp.array(float(seed_offset + 5)))
+        if include_cache:
+          self.kv_cache = nnx.Cache(jnp.array([10.0, 20.0, 30.0], dtype=jnp.float32) + seed_offset)
+        if include_intermediate:
+          self.sowed = nnx.Intermediate(jnp.array([42.0 + seed_offset], dtype=jnp.float32))
+        if extra_param:
+          self.extra_weight = nnx.Param(jnp.array([9.0, 8.0], dtype=jnp.float32))
+
+    return _MixedStateModel()
+
+  @staticmethod
+  def _snapshot_transient_leaves(model: nnx.Module) -> list[np.ndarray]:
+    """Snapshots all transient leaves (including typed PRNG keys) as NumPy arrays."""
+    transient = nnx.state(model, (nnx.RngState, nnx.Cache, nnx.Intermediate, nnx.BatchStat))
+    return [
+        np.asarray(jax.random.key_data(leaf))
+        if jax.dtypes.issubdtype(leaf.dtype, jax.dtypes.prng_key)
+        else np.asarray(leaf)
+        for leaf in jax.tree.leaves(transient)
+    ]
+
+  def test_checkpoint_excludes_transient_state_and_preserves_custom_persistent_vars(self):
+    """Saves only persistent model vars (including custom non-Param vars) and leaves live transient state untouched."""
+    cfg = self.setup_config(enable_checkpointing=True)
+    manager = checkpointing.CheckpointManager(cfg.checkpoint_dir, cfg)
+    try:
+      src_model = self._make_mixed_checkpoint_model(weight_scale=1.0, seed_offset=0)
+      self.assertTrue(manager.save_checkpoint(step=1, checkpoint_state=checkpointing.CheckpointState(model=src_model)))
+      manager.wait_until_finished()
+
+      # On-disk metadata must hold exactly the 3 persistent leaves and zero transient keys.
+      saved_model_meta = manager._checkpoint_manager.checkpointables_metadata(1).metadata["model_params"]
+      saved_leaves = jax.tree_util.tree_flatten_with_path(saved_model_meta)[0]
+      self.assertLen(saved_leaves, 3)
+      self.assertEqual(set(saved_model_meta), {"weights", "aux_bias", "layers"})
+      self.assertEqual(set(saved_model_meta["layers"]["0"]), {"scale"})
+
+      # Restore into a model with zeroed weights and distinct live transient/RNG state.
+      dst_model = self._make_mixed_checkpoint_model(weight_scale=0.0, seed_offset=100)
+      _ = dst_model.rngs.dropout()  # Advance live RNG count so count != 0.
+      live_transient_before = self._snapshot_transient_leaves(dst_model)
+      self.assertLen(live_transient_before, 15)
+
+      restored_step, _ = manager.restore_checkpoint(checkpointing.CheckpointState(model=dst_model))
+      self.assertEqual(restored_step, 1)
+
+      np.testing.assert_array_equal(np.asarray(dst_model.weights[...]), np.asarray(src_model.weights[...]))
+      np.testing.assert_array_equal(np.asarray(dst_model.aux_bias[...]), np.asarray(src_model.aux_bias[...]))
+      np.testing.assert_array_equal(
+          np.asarray(dst_model.layers[0].scale[...]), np.asarray(src_model.layers[0].scale[...])
+      )
+      live_transient_after = self._snapshot_transient_leaves(dst_model)
+      self.assertLen(live_transient_after, 15)
+      for got, want in zip(live_transient_after, live_transient_before):
+        np.testing.assert_array_equal(got, want)
+
+      with self.subTest("missing_required_persistent_leaf_raises"):
+        wider_model = self._make_mixed_checkpoint_model(weight_scale=0.0, seed_offset=200, extra_param=True)
+        with self.assertRaises(checkpointing.CheckpointRestoreError):
+          manager.restore_checkpoint(checkpointing.CheckpointState(model=wider_model))
+    finally:
+      manager.close()
+
+  def test_checkpoint_restores_on_disk_transient_leaves_and_rejects_missing_persistent_vars(self):
+    """Checkpoints holding on-disk transient leaves restore persistent weights without clobbering live state."""
+    cfg = self.setup_config(enable_checkpointing=True)
+    src_model = self._make_mixed_checkpoint_model(
+        weight_scale=1.0, seed_offset=0, include_cache=False, include_intermediate=False
+    )
+    # Write an unfiltered nnx.state(model) checkpoint containing both persistent and transient/RNG leaves.
+    manager = checkpointing.CheckpointManager(cfg.checkpoint_dir, cfg)
+    try:
+      manager._checkpoint_manager.save_checkpointables(
+          1, {"model_params": nnx.state(src_model)}, custom_metadata={"origin": "unfiltered"}, force=True
+      )
+      manager.wait_until_finished()
+      saved_model_meta = manager._checkpoint_manager.checkpointables_metadata(1).metadata["model_params"]
+      self.assertIn("rngs", saved_model_meta)
+      self.assertIn("calls", saved_model_meta)
+
+      for name, include_cache, expected_transient_leaves in (
+          ("exact_transient_keys", False, 13),
+          ("extra_live_transient_key", True, 14),
+      ):
+        with self.subTest(name):
+          dst_model = self._make_mixed_checkpoint_model(
+              weight_scale=0.0,
+              seed_offset=100,
+              include_cache=include_cache,
+              include_intermediate=False,
+          )
+          _ = dst_model.rngs.dropout()
+          live_transient_before = self._snapshot_transient_leaves(dst_model)
+          self.assertLen(live_transient_before, expected_transient_leaves)
+
+          step, meta = manager.restore_checkpoint(checkpointing.CheckpointState(model=dst_model))
+          self.assertEqual(step, 1)
+          self.assertEqual(meta, {"origin": "unfiltered"})
+          np.testing.assert_array_equal(np.asarray(dst_model.weights[...]), np.asarray(src_model.weights[...]))
+          np.testing.assert_array_equal(np.asarray(dst_model.aux_bias[...]), np.asarray(src_model.aux_bias[...]))
+          np.testing.assert_array_equal(
+              np.asarray(dst_model.layers[0].scale[...]), np.asarray(src_model.layers[0].scale[...])
+          )
+          live_transient_after = self._snapshot_transient_leaves(dst_model)
+          self.assertLen(live_transient_after, expected_transient_leaves)
+          for got, want in zip(live_transient_after, live_transient_before):
+            np.testing.assert_array_equal(got, want)
+
+      with self.subTest("missing_persistent_leaf_with_on_disk_transients_raises"):
+        wider_model = self._make_mixed_checkpoint_model(
+            weight_scale=0.0,
+            seed_offset=200,
+            include_cache=False,
+            include_intermediate=False,
+            extra_param=True,
+        )
+        with self.assertRaises(checkpointing.CheckpointRestoreError):
+          manager.restore_checkpoint(checkpointing.CheckpointState(model=wider_model))
+    finally:
+      manager.close()
+
   def test_record_and_get_metrics(self):
     t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
     # Record WeightedMetric
