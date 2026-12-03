@@ -154,6 +154,8 @@ constant_bound_config: ""
 # choose one of default, high, and highest.
 # https://kolonist26-jax-kr.readthedocs.io/en/latest/jax.lax.html#jax.lax.precision
 matmul_precision: "default"
+# Precision override for the MoE router gate matmul; "" follows matmul_precision.
+gate_matmul_precision: ""
 activations_in_float32: false # sets activations to float32 before nonlinearity it true, else dtype
 # used to replicate the quantization scale to avoid the inefficient xla fusion for 2d sharding.
 replicate_quant_scale: false
@@ -251,6 +253,7 @@ logits_via_embedding: false
 normalize_embedding_logits: true  # whether to normalize pre-softmax logits if logits_via_embedding is true
 logits_dot_in_fp32: false  # whether to use fp32 in logits_dense or shared_embedding dot product for stability
 cast_logits_to_fp32: true # whether to cast the logits to fp32. the higher precision is generally beneficial, but it can vary slightly.
+ce_bf16_logits_residual: false
 # Release the LM head's input and weight cotangents together in the backward pass (an optimization barrier), so the
 # [batch, length, vocab] dlogits is not kept alive until the weight-gradient matmul. Enabling it may increase
 # step time while potentially reducing peak memory.
@@ -394,6 +397,7 @@ moe_tc_ragged_gather_block_size: 1024 # moe_tc_ragged_sort: rows per grid step o
 moe_tc_ragged_reduce_block_size: 896 # moe_tc_ragged_sort: VMEM rows per block of the TC ragged gather-reduce.
 moe_tc_ragged_mask_padding: true # moe_tc_ragged_sort: zero the gather buffer rows past the valid count (left uninitialized otherwise).
 moe_tc_ragged_weights_on_activation: false # moe_tc_ragged_sort: apply routing weights on the (buffer, mlp) activation before wo instead of on the expert output before the unsort.
+moe_fold_expert_scale_into_wo: false # gemma4 sparse_matmul training (not prefill/decode or prefetch_fsdp_weights): multiply per_expert_scale into the sharded wo weight instead of gathering it per token into the top-k weights.
 moe_tc_ragged_flatten_block_size: 0 # moe_tc_ragged_sort: if > 0, Pallas (N, D/128, 128) <-> (N, D) relayout over the valid rows, this many rows per grid step; 0 uses XLA reshapes.
 moe_tc_ragged_3d_gmm: false # moe_tc_ragged_sort with tokamax gmm_v2: keep the sorted buffer in the (buffer, emb // 128, 128) layout through the GMMs.
 moe_tc_ragged_3d_dispatch: false # moe_tc_ragged_sort + moe_tc_ragged_3d_gmm: keep tokens in the (batch, seq, emb // 128, 128) layout through the EP all-gather and combine.
@@ -443,6 +447,7 @@ moe_tc_permute_expert_chunks: 1 # expert chunks per token block (1 = single pass
 moe_tc_permute_col_chunks: 1 # hidden-dimension column chunks (1 = single pass)
 use_gather_mosaic_kernel: false # whether to use a custom mosaic kernel for token gather ops
 ragged_unsort_spread_masked_indices: false # bit-identical: masked slots of the count-index unsort gather read distinct entries, not entry 0
+moe_sc_gather_reduce: false # sparse_matmul without the ring-of-experts ragged sort, moe_use_fused_gmm3d, moe_tc_permute or moe_tc_combine: gather tokens in expert order and run the top-k sums (dispatch backward, and the combine when it is a plain sum) on the SparseCore gather-reduce kernel on TPU7x (num_experts_per_tok 1, 2, 4 or 8); f32 TensorCore sum for other top-k, shapes it cannot take and other chips. With expert parallelism 1 and a non-Llama4 model (and no mlp_bias with use_te_grouped_gemm), routing weights are applied before wo (and to the wo bias) so the combine is a plain sum.
 ragged_gather_fallback: false # when true, unconditionally use the JAX reference implementation instead of the
                               # ragged gather SparseCore kernel. When false (default), use the SparseCore kernel.
 ragged_gather_reduce_fallback: false # when true, unconditionally use the JAX reference implementation instead of the
@@ -500,6 +505,7 @@ use_gmm_v2: false
 # Whether to use the heuristic tiling function from Tokamax GMM v2, when use_gmm_v2=true.
 # When enabled, custom tile sizes (`wi_tile...`, `wo_tile...`) are ignored.
 use_gmm_v2_heuristic_tiling: false
+moe_dropless_buffer_factor: -1.0 # m3 MoE EP receive-buffer factor: -1.0 auto (2.0 when ep_size >= 8, unbounded when ep_size < 8), 0.0 unbounded, or > 0.0 to bound buffer at factor * num_slots and route overflow in conditional round(s) with zero dropped tokens.
 
 norm_topk_prob: false # boolean to enable the top-k probability normalization. qwen3-specific normalization of router weights.
 
@@ -556,6 +562,9 @@ lineage_dq_reduction_steps: 1 # Lineage dkv dq reduction steps: 1 for VMEM reduc
 inhomogeneous_layer_cycle_interval: 1
 
 # pipeline parallelism
+# Maintainer note: If you add a new pipeline schedule or change the pipeline loop structure,
+# register it with src/maxtext/utils/pipeline_trace_lens.py (register_pipeline_schedule)
+# and update docs/guides/optimization/pipeline_parallelism_profiling.md.
 # The number of decoder layers is equal to the product of num_stages, num_layers_per_pipeline_stage and num_pipeline_repeats.
 # There is a tradeoff between the num_layers_per_pipeline_stage and num_pipeline_repeats: The more layers per stage the easier
 # it is to hide the pipeline communication behind the compute since there is more compute per stage, however there will be a larger bubble
@@ -633,6 +642,7 @@ set_remat_policy_on_layers_per_stage: false
 # 'save_qkv_proj', 'qkv_proj_offloaded', 'custom', 'minimal_offloaded', 'save_out_proj' and 'full'.
 # These options offer a trade-off between speed (fastest to slowest) and HBM usage (highest to lowest)
 remat_policy: 'full'
+scan_remat_prevent_cse: false
 # If "custom" remat_policy is chosen, you can select tensors from the following list to offload on host memory, rematerialize or save on device memory.
 # Pick one of these options for following tensors: ['remat','device','offload']
 decoder_layer_input: 'device' # this tensor cannot be rematerialized - it serves as periodic checkpoints that act as the remat start points
@@ -648,6 +658,7 @@ moe_mlpwi_1: 'remat'
 moe_mlpwo: 'remat'
 te_moe_dispatch_remat_location: 'remat' # TE EP dispatch outputs: recompute, save on device, or offload under custom remat.
 moe_x_sorted: 'remat' # routed (expert-sorted) MoE input plus its routing metadata; 'device' keeps it in HBM (tokens x top-k x emb per layer) so the backward skips the dispatch all-gather and ragged sort, 'offload' moves it to host, 'remat' recomputes it. Not supported with num_moe_emb_chunks > 0.
+moe_routed_output: 'remat' # routed MoE output after unpermute and the top-k combine; 'device' keeps it in HBM (tokens x emb per layer) for a consumer whose backward needs it (e.g. Gemma4's post-feedforward norm), so the backward skips replaying the combine, and with moe_sc_gather_reduce also the wo matmul and unpermute (the weighted combine still replays them for the routing-weight gradient). Not supported with te_moe_block.
 moe_routing_maps: 'remat' # MoE routing maps (top-k expert ids, ragged-sort permutations, sorted token indices and group sizes); with moe_tc_window_routing, also the TC group sizes
 moe_packed_routing_maps: 'remat' # routing state of the top-k router + packed routing sort (top-k values/ids, sorted routing, group sizes, density, fused gmm3d exact-top_k combine src_rows); 'device' or 'offload' needs remat_policy=custom, router_topk_matmul_vjp and moe_packed_routing_sort; not with use_ring_of_experts + use_ragged_sort, DeepSeek-V3-style / Gemma 4 routing, or use_random_routing
 # TODO: Update to moe_tc_routing_weights.
@@ -786,6 +797,23 @@ compress_ratios: [] # Per-layer compression ratios (0, 4, 128, etc).
 compressed_rope_max_timescale: 160_000 # If positive, used for Compressed Sparse/Heavy Attention.
 use_csa_streamindex_kernel: false # Whether to use Pallas TPU kernel for CSA StreamIndex score computation.
 use_csa_vmap_selection_mask: false # Build the CSA top-k selection mask with a vmapped scatter instead of a broadcast-compare (slower on TPU, where XLA fuses the compare).
+
+# DeepSeek-V4.1 parameters (cross-layer KV / indexer sharing, engram, hyper-connections)
+ds41_kv_source_layers: [] # Layers that compress their own KV; later layers with the same compress ratio reuse it.
+ds41_index_source_layers: [] # Layers that run the indexer; the layers after them reuse the selected top-k positions.
+ds41_candidate_source_layer: -1 # Layer whose index scores pre-select candidate blocks for later index sources (-1: off).
+ds41_candidate_topk_blocks: 0 # Candidate blocks kept per query.
+ds41_candidate_block_size: 0 # Compressed positions per candidate block.
+ds41_compressed_rope_yarn: false # Apply YaRN to the RoPE of compressed layers.
+ds41_hc_sinkhorn_iters: 20 # Sinkhorn iterations of the hyper-connection mixes.
+ds41_hc_eps: 1.0e-6 # Epsilon of the hyper-connection mixes.
+ds41_engram_layers: [] # Layers with an engram n-gram lookup.
+ds41_engram_vocab_size: 0 # Base bucket size for the engram hash primes.
+ds41_engram_max_ngram_size: 1 # Largest n-gram hashed by the engram.
+ds41_engram_n_heads: 0 # Engram hash heads per n-gram size.
+ds41_engram_head_dim: 0 # Engram table row size.
+ds41_engram_pad_id: 2 # Token filling n-gram slots that have no history.
+ds41_engram_compressed_vocab_size: 0 # Expected size of the compressed (normalized) tokenizer vocab (0: unchecked).
 
 # QK-Clip (Muon Clip) Configuration
 use_qk_clip: false  # Enable QK-Clip (supported in MLA with DotProduct or Tokamax Splash)
@@ -1317,6 +1345,13 @@ profile_periodically_period: -1 # If set to a positive integer, profile every pr
 # This is useful to debug scenarios where performance is changing.
 enable_tpu_profiling_options: false
 tpu_num_chips_to_profile_per_task: 1
+# When true and using SPMD pipeline parallelism with profiler="xplane", automatically profile one representative
+# process per pipeline stage, synchronize trace flush across processes, and merge the decoded cross-stage pipeline
+# timeline in-place into Process 0's .xplane.pb for XProf (applies to SPMD pipeline parallelism only; MPMD is
+# automatically skipped). If enable_tpu_profiling_options=true and a profiled process owns devices from multiple
+# pipeline stages, tpu_num_chips_to_profile_per_task is automatically raised to cover all local chips. Set to false to
+# restore legacy Process-0-only profiling.
+enable_pipeline_stage_profiling: true
 tpu_num_sparse_core_tiles_to_trace: 1
 tpu_num_sparse_cores_to_trace: 2
 
@@ -1398,6 +1433,7 @@ gradient_clipping_threshold: 1.0
 gradient_accumulation_steps: 1
 
 opt_type: "adamw"  # one of "adamw", "adam_pax", "sgd", or "muon"
+param_update_stochastic_rounding: false # Stochastically round optimizer updates into bf16 params (no fp32 master copy otherwise loses small updates).
 
 # If true, skip the training step when loss or gradient spike is detected
 # No updates for both weights and momentums (if applies)
@@ -1434,6 +1470,7 @@ muon_weight_decay: 0 # Strength of the weight decay regularization. This is mult
 muon_consistent_rms: None # If None, apply width scaling to updates. If float, apply consistent rms scaling (recommend 0.2).
 muon_include_routers: true # Whether to apply Muon updates to MoE router matrices. If False, routers are optimized with AdamW.
 muon_use_all_to_all: false # Whether to use all-to-all communication during Newton-Schulz iterations in maxtext_muon.
+muon_per_head_qkv: false # Whether to orthogonalize head-expanded (3D+) attention QKV projections per head (leaves `out` flattened; changes update direction/scaling, recommend `use_qk_norm`).
 
 
 # Use iota operator in Embed

@@ -2158,7 +2158,7 @@ class RoutedMoE(nnx.Module):
         # so we don't apply it here to avoid redundant computation.
         # See https://github.com/vllm-project/tpu-inference/blob/main/tpu_inference/layers/common/fused_moe_gmm.py#L58.
         score_func="" if self.config.attention in ("vllm_rpa", "vllm_batched_rpa") else self.config.routed_score_func,
-        matmul_precision=self.config.matmul_precision,
+        matmul_precision=getattr(self.config, "gate_matmul_precision", "") or self.config.matmul_precision,
         shard_mode=config.shard_mode,
         decoder_block=self.config.decoder_block,
         rngs=self.rngs,
@@ -2513,6 +2513,29 @@ class RoutedMoE(nnx.Module):
           self, WO, self.quant.einsum(mesh_axes=wo_axes), down_eqn, dummy_h, wo_sample, quant=self.quant
       )
 
+  def _fold_expert_scale_into_wo(self) -> bool:
+    """moe_fold_expert_scale_into_wo: sparse_matmul scales wo by per_expert_scale instead of the top-k weights.
+
+    Config and layer conditions only; `__call__` also requires `model_mode == MODEL_MODE_TRAIN` and threads the
+    result down to `get_topk` as `fold_expert_scale`, so get_topk never reads it.
+    """
+    cfg = self.config
+    return (
+        self.per_expert_scale is not None
+        and cfg.moe_fold_expert_scale_into_wo
+        and cfg.sparse_matmul
+        and not cfg.mlp_bias  # wo_bias is added after wo; the top-k path scales it, a scaled wo would not.
+        # fsdp_prefetch hands __call__ the all-gathered wo, so the multiply would cover every expert, not a shard.
+        and not cfg.prefetch_fsdp_weights
+        and not cfg.te_moe_block
+        and cfg.attention not in ("vllm_rpa", "vllm_batched_rpa")
+        and self.wo_scale is None
+        and not quantizations.in_serve_mode(self.quant)
+        and not (cfg.model_call_mode == "inference" and cfg.fuse_expert_scales)
+        # fp8 weight all-gather (QWAG): wo's fixed or (by default) cross-expert scale would not follow a scaled wo.
+        and ctypes.moe_qwag_flag(cfg) is None
+    )
+
   def _maybe_shard_with_logical(self, inputs, logical_name):
     return maybe_shard_with_logical(
         inputs,
@@ -2602,12 +2625,16 @@ class RoutedMoE(nnx.Module):
       forced_routed_experts=None,
       per_expert_scale=None,
       token_mask=None,
+      fold_expert_scale=False,
   ):
     """get topk.
 
     `per_expert_scale` (Gemma 4 only) is normally read off the module, but the
     sparse path runs inside a `jax.shard_map` that cannot close over an array
     living on explicit mesh axes, so it hands the value in instead.
+
+    `fold_expert_scale` (moe_fold_expert_scale_into_wo): the caller already multiplied per_expert_scale into wo,
+    so it is not applied to the top-k weights here.
 
     `token_mask` (batch, sequence) bool, True for real tokens, marks padding rows (e.g. the all-zero rows of
     `elastic_global_batch_size_mode='constant_padded'`). It is applied after the router has run, so the real
@@ -2624,7 +2651,8 @@ class RoutedMoE(nnx.Module):
       top_k_weights = jnp.where(keep, top_k_weights, jnp.zeros((), top_k_weights.dtype))
       return top_k_weights, top_k_indices
 
-    if per_expert_scale is None and self.per_expert_scale is not None:
+    # fold_expert_scale (moe_fold_expert_scale_into_wo): the caller multiplied per_expert_scale into wo instead.
+    if per_expert_scale is None and self.per_expert_scale is not None and not fold_expert_scale:
       per_expert_scale = self.per_expert_scale[...]
     # shape of top_k_weights & top_k_indices:
     # (batch, sequence, num_experts_per_tok).
@@ -2751,6 +2779,7 @@ class RoutedMoE(nnx.Module):
     if self.config.decoder_block in (
         ctypes.DecoderBlockType.DEEPSEEK,
         ctypes.DecoderBlockType.DEEPSEEK4,
+        ctypes.DecoderBlockType.DEEPSEEK41,
         ctypes.DecoderBlockType.MING,
         ctypes.DecoderBlockType.HY4,
         ctypes.DecoderBlockType.GLM5,
@@ -2886,6 +2915,7 @@ class RoutedMoE(nnx.Module):
           in (
               ctypes.DecoderBlockType.DEEPSEEK,
               ctypes.DecoderBlockType.DEEPSEEK4,
+              ctypes.DecoderBlockType.DEEPSEEK41,
               ctypes.DecoderBlockType.HY4,
               ctypes.DecoderBlockType.GLM5,
           )
@@ -2931,6 +2961,7 @@ class RoutedMoE(nnx.Module):
       physical_route_fn=None,
       has_invalid_slots=False,
       _return_sorted_weights=False,
+      fold_expert_scale=False,
   ):
     """Permute tokens to group by expert to fit gmm call.
 
@@ -2957,6 +2988,8 @@ class RoutedMoE(nnx.Module):
         home/replica slots after `-1` padding slots have been replaced with safe indices.
       has_invalid_slots: True when `precomputed_topk` may contain unused (-1) expert slots even if
         `forced_routed_experts` / `token_mask` were already consumed before the EP all-gather.
+      fold_expert_scale: moe_fold_expert_scale_into_wo is active, so get_topk leaves per_expert_scale out of the
+        top-k weights (the caller multiplied it into wo).
     """
     is_qarray = isinstance(inputs, qpl.QArray)
     has_per_token_scale = is_qarray and inputs.scale.size > 1
@@ -2980,6 +3013,7 @@ class RoutedMoE(nnx.Module):
           forced_routed_experts,
           per_expert_scale=per_expert_scale,
           token_mask=token_mask,
+          fold_expert_scale=fold_expert_scale,
       )
     # Unused slots (expert id -1, from forced routing or token_mask padding) and physical_route_fn's replica bins are
     # counted by the bincount group sizes below but not by summed_expert_mask, so those calls keep that path.
@@ -3239,6 +3273,11 @@ class RoutedMoE(nnx.Module):
       if skip_token_gather:
         # moe_use_fused_gmm3d: the fused expert kernels DMA the routed rows straight from the token buffer.
         sorted_inputs = None
+      elif getattr(self.config, "moe_sc_gather_reduce", False) and not is_qarray:
+        # As moe_use_direct_token_gather, with the backward top-k sum on SparseCore.
+        sorted_inputs = sort_activations.gather_topk_rows(
+            inputs_2d.astype(self.dtype), sorted_selected_experts, self.num_experts_per_tok
+        )
       elif self.config.moe_use_direct_token_gather:
         if _use_moe_tc_kernel(self, "moe_tc_permute", is_qarray):
           # Gather tokens into expert-sorted order on the TensorCore (kernels/moe_combine_tc.py).
@@ -3345,11 +3384,15 @@ class RoutedMoE(nnx.Module):
       tc_routing=None,
       tc_prescaled=False,
       tc_out_3d=False,
+      sc_prescaled=False,
   ):
     """Unpermute tokens to original order and combine weights.
 
     With tc_out_3d (moe_tc_ragged_3d_dispatch), the TC combine stays in the (emb // 128, 128) layout and
     the result is (batch, seq, emb // 128, 128).
+
+    With sc_prescaled (moe_sc_gather_reduce), the routing weights were applied before wo, so the combine is a plain
+    top-k sum.
     """
 
     if tc_routing is not None:
@@ -3392,6 +3435,8 @@ class RoutedMoE(nnx.Module):
           index_math=self.config.moe_routing_index_math,
           spread_masked_indices=self.config.ragged_unsort_spread_masked_indices,
       )
+    elif sc_prescaled:
+      output = sort_activations.unsort_and_sum(intermediate, sorted_selected_experts, self.num_experts_per_tok)
     elif _use_moe_tc_kernel(self, "moe_tc_combine"):
       # Fused TensorCore unpermute + top-k weighted sum (f32 accumulation; kernels/moe_combine_tc.py).
       combine_weights = (
@@ -3413,10 +3458,20 @@ class RoutedMoE(nnx.Module):
     else:
       has_ep_fn = hasattr(self, "get_expert_parallelism_size")
       ep_size = self.get_expert_parallelism_size() if has_ep_fn else 1
+      # Reshaping [tokens * k, emb] to [tokens, k, emb] splits TPU 8-sublane
+      # tiles into materialized HBM relayouts when k % 8 != 0 (e.g. k=4 in
+      # gpt-oss-120b), whereas [k, tokens, emb] keeps `tokens` sublane-aligned
+      # as a zero-copy bitcast. Although 8-sublane tiling is TPU-specific, the
+      # gate is intentionally not conditioned on `config.hardware`, so other
+      # backends take the same transposed path when k % 8 != 0. Both layouts
+      # are numerically identical, and the transposed layout was the only one on
+      # every backend between PR #6091 and the EP=1 gate (no new path for GPU).
+      tpu_sublane_size = 8
       use_transposed_combine = (
           ep_size > 1
           or getattr(self.config, "prefetch_fsdp_weights", False)
           or getattr(self.config, "moe_use_direct_token_gather", False)
+          or self.num_experts_per_tok % tpu_sublane_size != 0
       )
       if use_transposed_combine:
         reshaped_weights = jnp.reshape(weights, (-1, self.num_experts_per_tok))
@@ -3845,6 +3900,7 @@ class RoutedMoE(nnx.Module):
       n_chunks,
       per_expert_scale=None,
       token_mask=None,
+      fold_expert_scale=False,
   ):
     """Returns True if permute()'s ragged buffer would overflow for any chunk on any EP shard.
 
@@ -3860,6 +3916,7 @@ class RoutedMoE(nnx.Module):
         forced_routed_experts,
         per_expert_scale=per_expert_scale,
         token_mask=token_mask,
+        fold_expert_scale=fold_expert_scale,
     )
     batch, seq_len, top_k = selected_experts.shape
     # Forced-routing and token_mask padding (-1) maps to no shard, so one_hot gives it an all-zero row.
@@ -3889,6 +3946,7 @@ class RoutedMoE(nnx.Module):
       forced_routed_experts=None,
       token_mask=None,
       moe_qwag_weight_amax=None,
+      fold_expert_scale=False,
   ):
     """Perform sparse matrix multiplication of inputs and Experts.
 
@@ -4023,6 +4081,21 @@ class RoutedMoE(nnx.Module):
         output = jnp.roll(output, row_start, axis=0)
       return jax.lax.convert_element_type(output, out_dtype)
 
+    def extract_vma(tensor):
+      # Extract underlying array from QArray to inspect sharding annotation string.
+      if isinstance(tensor, qpl.QArray):
+        tensor = tensor.qvalue
+      # Parses the varying mesh axes from JAX's type string for a tensor inside shard_map.
+      # jax.typeof(t) renders as e.g. 'f32[128,256]{V:(expert, fsdp)}'; this extracts
+      # ('expert', 'fsdp'). Returns () if the tensor has no varying axes.
+      type_str = str(jax.typeof(tensor))
+      if "{V:" in type_str:
+        start = type_str.index("{V:") + 3
+        end = type_str.index("}", start)
+        vma_content = type_str[start:end].strip("()")
+        return tuple(sorted(a.strip() for a in vma_content.split(",")))
+      return tuple()
+
     def gmm(
         inputs,
         kernel,
@@ -4040,21 +4113,6 @@ class RoutedMoE(nnx.Module):
         bias=None,
         rhs_amax=None,
     ):
-      def extract_vma(tensor):
-        # Extract underlying array from QArray to inspect sharding annotation string.
-        if isinstance(tensor, qpl.QArray):
-          tensor = tensor.qvalue
-        # Parses the varying mesh axes from JAX's type string for a tensor inside shard_map.
-        # jax.typeof(t) renders as e.g. 'f32[128,256]{V:(expert, fsdp)}'; this extracts
-        # ('expert', 'fsdp'). Returns () if the tensor has no varying axes.
-        type_str = str(jax.typeof(tensor))
-        if "{V:" in type_str:
-          start = type_str.index("{V:") + 3
-          end = type_str.index("}", start)
-          vma_content = type_str[start:end].strip("()")
-          return tuple(sorted(a.strip() for a in vma_content.split(",")))
-        return tuple()
-
       is_native_kernel = isinstance(kernel, qpl.QArray)
       if self.config.megablox and not self.config.use_tokamax_gmm and not self.config.moe_quantize_token_all_gather:
         lhs_vma_axes = extract_vma(inputs)
@@ -4435,6 +4493,13 @@ class RoutedMoE(nnx.Module):
       token_mask_pspec = maybe_replicate_incompatible_batch(
           self._logical_to_mesh_axes((batch_logical_axis, "activation_norm_length_routed")), token_mask
       )
+    varying_route_axes = set()
+    for route_spec in (gate_logits_pspec, decoder_tokens_pspec, token_mask_pspec):
+      if route_spec is not None:
+        for dim in route_spec.partitions if isinstance(route_spec, P) else route_spec:
+          for ax in mesh_axes_for_dim(dim):
+            if self.mesh.shape.get(ax, 1) > 1:
+              varying_route_axes.add(ax)
     bias_update_axis_names = _batch_axis_names(gate_logits_pspec)
     # In RoE, logits are already all-gathered across self._expert_parallelism_name before
     # routing, so each shard evaluates the full batch and computes identical token counts.
@@ -4605,6 +4670,7 @@ class RoutedMoE(nnx.Module):
           forced_routed_experts,
           per_expert_scale=per_expert_scale,
           token_mask=token_mask,
+          fold_expert_scale=fold_expert_scale,
       )
       packed = _ep_all_gather(pack_routing_for_all_gather(local_weights, local_ids))
       tag_fn = routing_tag_fn(self.config)
@@ -4687,6 +4753,7 @@ class RoutedMoE(nnx.Module):
             forced_routed_experts,
             per_expert_scale=per_expert_scale,
             token_mask=token_mask,
+            fold_expert_scale=fold_expert_scale,
         )
         precomputed_topk = (_ep_all_gather(weights), _ep_all_gather(selected_experts))
         has_invalid_slots_override = forced_routed_experts is not None or token_mask is not None
@@ -4742,6 +4809,7 @@ class RoutedMoE(nnx.Module):
           precomputed_topk=precomputed_topk,
           precomputed_density_prob=precomputed_density_prob,
           per_expert_scale=per_expert_scale,
+          fold_expert_scale=fold_expert_scale,
           token_mask=token_mask,
           has_invalid_slots=has_invalid_slots_override,
       )
@@ -4785,6 +4853,7 @@ class RoutedMoE(nnx.Module):
         per_expert_scale=None,
         skip_token_gather=False,
         token_mask=None,
+        replica_gather_axes=(),
     ):
       local_sorted_indices = None
       all_shards_group_sizes = None
@@ -4821,6 +4890,13 @@ class RoutedMoE(nnx.Module):
           local_counts = jnp.bincount(flat_logical, weights=count_weights, length=self.config.num_experts).astype(
               jnp.int32
           )
+          if replica_gather_axes:
+            varying_axes = extract_vma(local_counts) if self.config.check_vma else varying_route_axes
+            sync_axes = tuple(ax for ax in replica_gather_axes if ax in varying_axes)
+            if sync_axes:
+              # Sum counts across non-EP weight-gather axes (e.g. QAG over "fsdp") so every shard that gathers
+              # or reduce-scatters replica slots [L, L + R) computes the exact same ReplicaPlan.
+              local_counts = jax.lax.psum(local_counts, axis_name=sync_axes[0] if len(sync_axes) == 1 else sync_axes)
           counts_src = jax.lax.all_gather(local_counts, axis_name=self._expert_parallelism_name)
           replica_plan = moe_replica_planner.compute_plan_iter(
               counts_src,
@@ -4867,6 +4943,7 @@ class RoutedMoE(nnx.Module):
           compute_lb_loss=not use_megatron_seq_aux_loss,
           return_expert_counts=True,
           per_expert_scale=per_expert_scale,
+          fold_expert_scale=fold_expert_scale,
           skip_token_gather=skip_token_gather,
           token_mask=token_mask,
           physical_route_fn=physical_route_fn,
@@ -4996,6 +5073,7 @@ class RoutedMoE(nnx.Module):
         skip_token_gather=False,
         token_mask=None,
         gathered_topk=None,
+        replica_gather_axes=(),
     ):
       """Performs both across device and within device token routing/sorting"""
       num_ep = self.get_expert_parallelism_size()
@@ -5036,6 +5114,7 @@ class RoutedMoE(nnx.Module):
             per_expert_scale=per_expert_scale,
             skip_token_gather=skip_token_gather,
             token_mask=token_mask,
+            replica_gather_axes=replica_gather_axes,
         )
 
     def non_expert_axes(pspec_dim_axes):
@@ -5643,8 +5722,22 @@ class RoutedMoE(nnx.Module):
         w_rows = tc_buffer_row_weights(routing.tc_routing, jnp.ravel(routing.weights), output0.shape[0])
         if self.config.moe_tc_routing_checkpoint != "remat":
           w_rows = adc.checkpoint_name(w_rows, "moe_tc_routing_checkpoint")
+      # moe_sc_gather_reduce: weight the sorted (rows, mlp) activation instead of the (rows, emb) expert output, so the
+      # combine is a plain top-k sum; w * (h @ wo + b) = (w * h) @ wo + w * b, so the wo bias is weighted too where it
+      # is added after the GEMM (not with use_te_grouped_gemm, which can fuse it). f32 weights keep the product and the
+      # routing-weight gradient (a reduction over mlp) in f32.
+      sc_prescaled = (
+          self.config.moe_sc_gather_reduce
+          and not self.config.use_ring_of_experts
+          and self.get_expert_parallelism_size() == 1
+          and not (self.config.mlp_bias and self.config.use_te_grouped_gemm)
+          and self.config.decoder_block != ctypes.DecoderBlockType.LLAMA4
+      )
+      if sc_prescaled:
+        flat_weights = jnp.ravel(routing.weights).astype(jnp.float32)
+        w_rows = _sort_activations(flat_weights, routing.sorted_selected_experts, self.config.use_custom_sort_vjp)
       intermediate_layer = self.apply_ffn_activation(output0, output1)
-      if tc_prescaled:
+      if tc_prescaled or sc_prescaled:
         intermediate_layer = (intermediate_layer * w_rows[:, None]).astype(intermediate_layer.dtype)
       wo_gather_axes, wo_tile_size = get_wo_gmm_params()
       # Native TE bias is baked into the GEMM, which runs *before* the TP
@@ -5713,13 +5806,21 @@ class RoutedMoE(nnx.Module):
       if self.config.mlp_bias:
         mask = local_rows_mask(intermediate_output, routing, route_metadata)
         if not use_te_wo_bias:
-          if tc_prescaled:
+          if tc_prescaled or sc_prescaled:
             # The unsort skips the routing weights, so weight the bias too: w * (h @ wo + b) = (w * h) @ wo + w * b.
             wo_bias = (wo_bias * w_rows[:, None]).astype(wo_bias.dtype)
           intermediate_output = intermediate_output + wo_bias
         intermediate_output = jnp.where(mask[:, None], intermediate_output, 0)
       intermediate_output = adc.checkpoint_name(adc.checkpoint_name(intermediate_output, "mlpwo"), "moe_mlpwo")
-      return intermediate_output, wo, tc_prescaled, x_is_3d, use_fused_tc_unsort, use_fused_combine_bwd_qarray
+      return (
+          intermediate_output,
+          wo,
+          tc_prescaled,
+          sc_prescaled,
+          x_is_3d,
+          use_fused_tc_unsort,
+          use_fused_combine_bwd_qarray,
+      )
 
     def _ring_unpermute(intermediate_output, routing, batch_size, sequence_length, tc_prescaled=False, x_is_3d=False):
       """Ring of experts: unsort, weight and sum the outputs locally, as [expert shards x batch, seq, ...]."""
@@ -5844,6 +5945,13 @@ class RoutedMoE(nnx.Module):
             token_mask=token_mask,
         )
       else:
+        ep_name = self._expert_parallelism_name
+        ep_names = set(ep_name) if isinstance(ep_name, tuple) else {ep_name}
+        replica_gather_axes = (
+            tuple(dict.fromkeys(ax for ax, _ in get_wi_gmm_params()[0] + get_wo_gmm_params()[0] if ax not in ep_names))
+            if self.config.expert_replicas_per_device > 0
+            else ()
+        )
         x_tokens = x
         x, routing, route_metadata = route(
             x,
@@ -5857,6 +5965,7 @@ class RoutedMoE(nnx.Module):
             skip_token_gather=use_fused_gmm3d,
             token_mask=token_mask,
             gathered_topk=gathered_topk,
+            replica_gather_axes=replica_gather_axes,
         )
         x, routing, route_metadata = _tag_routed(x, routing, route_metadata)
         if route_metadata.replica_plan is not None:
@@ -5875,11 +5984,45 @@ class RoutedMoE(nnx.Module):
                   f"expert replication expects 3D local {w_name} weights with leading dim {expected_local} "
                   f"(num_experts={self.config.num_experts} // num_ep={ep_size}), got shape {w_arr.shape}."
               )
-          ep_name = self._expert_parallelism_name
-          w0 = moe_replica_weights.extend_with_replicas(w0, plan, ep_name, ep_size, self.dtype)
-          if w1 is not None:
-            w1 = moe_replica_weights.extend_with_replicas(w1, plan, ep_name, ep_size, self.dtype)
-          wo = moe_replica_weights.extend_with_replicas(wo, plan, ep_name, ep_size, self.dtype)
+          gmm_rule = qpl.get_current_rule("gmm") if self.config.use_qwix_quantization else None
+          if gmm_rule is not None and gmm_rule.weight_qtype is not None:
+            # Quantize at home so home rows match R=0 codes/scales and replicas carry their home scale.
+            if not (self.config.use_tokamax_gmm and self.config.use_gmm_v2 and self.config.hardware != "cpu"):
+              raise NotImplementedError("quantized expert replication requires the tokamax gmm_v2 kernel on TPU.")
+            # ops.gmm only runs QAG (_fwd_gather_weight / _drhs_scatter_weight) when both bwd_qtype and fixed
+            # weight calibration are set on the gmm rule.
+            if replica_gather_axes and not (
+                gmm_rule.bwd_qtype and (gmm_rule.weight_calibration_method or "").startswith("fixed")
+            ):
+              raise NotImplementedError(
+                  "expert_replicas_per_device > 0 with in-kernel expert weight gathers (e.g. "
+                  "shard_embed_moe_on_fsdp=True) requires fixed weight calibration and bwd_qtype on the Qwix gmm rule."
+              )
+            channelwise = () if gmm_rule.disable_channelwise_axes else (2,)
+            w0, w1, wo = (
+                None
+                if w is None
+                else moe_replica_weights.extend_quantized_with_replicas(
+                    w,
+                    plan,
+                    ep_name,
+                    ep_size,
+                    self.dtype,
+                    gmm_rule.weight_qtype,
+                    gmm_rule.weight_calibration_method,
+                    channelwise,
+                )
+                for w in (w0, w1, wo)
+            )
+          else:
+            if replica_gather_axes:
+              raise NotImplementedError(
+                  "unquantized expert_replicas_per_device > 0 does not support in-kernel expert weight gathers."
+              )
+            w0 = moe_replica_weights.extend_with_replicas(w0, plan, ep_name, ep_size, self.dtype)
+            if w1 is not None:
+              w1 = moe_replica_weights.extend_with_replicas(w1, plan, ep_name, ep_size, self.dtype)
+            wo = moe_replica_weights.extend_with_replicas(wo, plan, ep_name, ep_size, self.dtype)
 
         if use_fused_gmm3d:
           # The fused kernels gather the tokens in-kernel (route() returned x=None): the whole expert MLP and
@@ -5909,7 +6052,7 @@ class RoutedMoE(nnx.Module):
             moe_qwag_weight_amax=moe_qwag_weight_amax,
         )
 
-      intermediate_output, wo, tc_prescaled, x_is_3d, use_fused_tc_unsort, use_fused_combine_bwd_qarray = (
+      intermediate_output, wo, tc_prescaled, sc_prescaled, x_is_3d, use_fused_tc_unsort, use_fused_combine_bwd_qarray = (
           _down_projection(
               x,
               output0,
@@ -5997,6 +6140,7 @@ class RoutedMoE(nnx.Module):
           sequence_length=sequence_length,
           use_custom_sort_vjp=self.config.use_custom_sort_vjp,
           group_sizes=routing.group_sizes,
+          sc_prescaled=sc_prescaled,
       )
 
       return (
@@ -6012,7 +6156,8 @@ class RoutedMoE(nnx.Module):
     # Gemma 4's per-expert router scale is consumed by get_topk, deep inside the
     # shard_map below. A shard_map cannot close over an array that lives on explicit
     # mesh axes, so it is threaded down as an argument instead of read off the module.
-    per_expert_scale = None if self.per_expert_scale is None else self.per_expert_scale[...]
+    # With `fold_expert_scale` the caller already multiplied it into wo.
+    per_expert_scale = None if self.per_expert_scale is None or fold_expert_scale else self.per_expert_scale[...]
 
     def keep_reduced(pspec, w):
       # Weights all-gathered by fsdp_prefetch arrive typed `reduced` over the FSDP axes; shard_map requires
@@ -6210,7 +6355,7 @@ class RoutedMoE(nnx.Module):
             #    so the TensorCore runs that GEMM while the gather-reduce is on the SparseCore.
             unpermuted, output0 = barrier_tie(unpermuted, output0)
             outs.append(_ring_reduce_scatter(unpermuted))
-          intermediate_output, wo_c, tc_prescaled, x_is_3d, _, _ = _down_projection(
+          intermediate_output, wo_c, tc_prescaled, _, x_is_3d, _, _ = _down_projection(
               x_c,
               output0,
               output1,
@@ -6419,6 +6564,7 @@ class RoutedMoE(nnx.Module):
           n_chunks,
           per_expert_scale,
           token_mask=token_mask,
+          fold_expert_scale=fold_expert_scale,
       )
 
       # Both branches return required_rbf with the same structure: None when the
@@ -7716,6 +7862,7 @@ class RoutedMoE(nnx.Module):
       forced_routed_experts: jax.Array | None = None,
       token_mask: jax.Array | None = None,
       moe_qwag_weight_amax: tuple[jax.Array, jax.Array, jax.Array] | None = None,
+      model_mode: str | None = None,
   ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
     """Executes the routed MoE block.
 
@@ -7732,12 +7879,15 @@ class RoutedMoE(nnx.Module):
         load-balance loss and the routed-bias update, and get a zero output; real tokens are computed exactly
         as without the mask. Not supported with `te_moe_block` or the fused inference MoE kernel.
       moe_qwag_weight_amax: Optional precomputed (wi_0, wi_1, wo) amax for dynamic QWAG; computed here if None.
+      model_mode: One of the `common_types.MODEL_MODE_*` values, if the caller knows it. Only
+        `moe_fold_expert_scale_into_wo` reads it: the fold applies only for MODEL_MODE_TRAIN.
 
     Returns:
       A tuple containing the MoE output, the load balance loss (if applicable),
       and any routed bias updates.
     """
     cfg = self.config
+    fold_expert_scale = model_mode == ctypes.MODEL_MODE_TRAIN and self._fold_expert_scale_into_wo()
     if cfg.te_moe_block and gate_inputs is not None:
       raise ValueError("te_moe_block=True does not support separate gate_inputs.")
     if cfg.te_moe_block and cfg.use_random_routing and forced_routed_experts is not None:
@@ -7838,6 +7988,18 @@ class RoutedMoE(nnx.Module):
       wo_raw = self.wo[...]
     if is_fused_moe_path:
       wo_kernel, wo_native_scale = _maybe_native_fused_weight(wo_raw, wo_scale)
+    elif fold_expert_scale:
+      # Scale the sharded f32 weight (~1 expert per device under shard_exp_on_fsdp) before the cast, instead of a
+      # per-token gather of the scale in get_topk.
+      wo = wo_raw
+      scale = self.per_expert_scale[...].astype(wo.dtype)
+      if cfg.shard_mode == ShardMode.EXPLICIT:
+        # Explicit mode does not reshard a broadcast operand. The scale is sharded on "exp", but wo's expert dim
+        # may be on other mesh axes (shard_exp_on_fsdp puts it on fsdp), so replicate the scale. Matching wo's
+        # `reduced` axes also covers a wo all-gathered by fsdp_prefetch, which the gate excludes today.
+        scale = jax.sharding.reshard(scale, NamedSharding(self.mesh, P(None, reduced=_reduced_axes(wo))))
+      wo = wo * scale[:, None, None]
+      wo_kernel, wo_native_scale = _maybe_native_gmm_weight(wo, None), None
     else:
       wo_kernel, wo_native_scale = _maybe_native_gmm_weight(wo_raw, wo_scale), None
 
@@ -7906,7 +8068,8 @@ class RoutedMoE(nnx.Module):
     # For fused MoE path (inference only), if we have not fused expert
     # scales at init, we must apply them to wo_kernel here because
     # fused_moe_func doesn't support them. Other paths (dense/sparse
-    # matmul) apply them to top_k_weights in get_topk.
+    # matmul) apply them to top_k_weights in get_topk, or to wo above
+    # under moe_fold_expert_scale_into_wo.
     if is_fused_moe_path:
       if self.per_expert_scale is not None and not (cfg.model_call_mode == "inference" and cfg.fuse_expert_scales):
         if wo_native_scale is not None:
@@ -7974,6 +8137,7 @@ class RoutedMoE(nnx.Module):
           forced_routed_experts=forced_routed_experts,
           token_mask=token_mask,
           moe_qwag_weight_amax=moe_qwag_weight_amax,
+          fold_expert_scale=fold_expert_scale,
       )
     else:
       output, lb_loss, bias_updates = self.dense_matmul(
@@ -7990,6 +8154,11 @@ class RoutedMoE(nnx.Module):
           forced_routed_experts=forced_routed_experts,
           token_mask=token_mask,
       )
+    # Remat tag for the routed output after unpermute and the top-k combine (custom policy, moe_routed_output).
+    # Saving it skips replaying the combine; with moe_sc_gather_reduce (weights applied before wo) also the wo matmul
+    # and unpermute, which the weighted combine still needs for the routing-weight gradient. te_moe_block returns
+    # above without it; config validation rejects moe_routed_output != remat there.
+    output = adc.checkpoint_name(output, "moe_routed_output")
     return output, lb_loss, bias_updates
 
 
@@ -8056,7 +8225,8 @@ class RoutedAndSharedMoE(nnx.Module):
     shared_expert_mlp_dim = maxtext_utils.get_shared_expert_mlp_dim(self.config)
     # DeepSeek-V4 clamps the shared expert's SwiGLU like the routed experts (apply_ffn_activation).
     clamp_shared = (
-        self.config.decoder_block == ctypes.DecoderBlockType.DEEPSEEK4 and self.config.mlp_activations_limit > 0.0
+        self.config.decoder_block in (ctypes.DecoderBlockType.DEEPSEEK4, ctypes.DecoderBlockType.DEEPSEEK41)
+        and self.config.mlp_activations_limit > 0.0
     )
     self.shared_experts = linears.MlpBlock(
         mesh=self.mesh,

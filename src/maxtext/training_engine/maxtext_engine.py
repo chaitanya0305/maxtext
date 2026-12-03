@@ -25,7 +25,6 @@ import contextlib
 import dataclasses
 import enum
 import functools
-import gc
 import time
 from typing import Any, Optional
 
@@ -44,6 +43,7 @@ from maxtext.integration.vllm.convert_utils import (
     resolve_prefuse_moe_weights,
     resolve_rollout_tp,
 )
+from maxtext.integration.vllm.weight_converter import WeightConverter
 from maxtext.optimizers import optimizers
 from maxtext.trainers.pre_train import train as maxtext_train
 from maxtext.training_engine import abstract_engine
@@ -56,7 +56,9 @@ from maxtext.utils import maxtext_utils
 from maxtext.utils import model_creation_utils
 from maxtext.utils import sharding
 from maxtext.utils import train_utils
+from maxtext import weights
 import numpy as np
+from orbax.checkpoint import v1 as ocp
 
 # `id` of the empty buffer `get_metrics` returns when no metrics have been recorded.
 # Mirrors Tunix's `PeftTrainer.get_metrics`, which returns `MetricsBuffer(id=-1)` in the
@@ -197,6 +199,14 @@ _UNCOMPARABLE_STRUCTURE_HINT = (
     "dtypes, which compare cleanly. Recompilation stays correct, but the cost is now paid "
     "every step, so this is worth reporting rather than living with."
 )
+
+
+def _strip_metadata(payload: Any) -> Any:
+  """Returns `payload` with any dataclass `metadata` field cleared to `{}`."""
+  if dataclasses.is_dataclass(payload) and "metadata" in payload.__dataclass_fields__:
+    return dataclasses.replace(payload, metadata={})
+  return payload
+
 
 # The mesh axis a data-parallel gradient all-reduce runs over. Only this one is ever tagged
 # `reduced`/`unreduced`; see `_deferred_all_reduce_shardings`.
@@ -443,7 +453,7 @@ def _normalize_loss_output(out: Any, has_aux: bool) -> abstract_engine.LossOutpu
   )
 
 
-def _to_aval(value: Any, target_sharding: jax.sharding.Sharding | None = None) -> Any:
+def to_aval(value: Any, target_sharding: jax.sharding.Sharding | None = None) -> Any:
   """Returns `value` as a `jax.ShapeDtypeStruct` on `target_sharding` or its own, or unchanged if it has no shape."""
   if not hasattr(value, "shape") or not hasattr(value, "dtype"):
     return value
@@ -452,174 +462,6 @@ def _to_aval(value: Any, target_sharding: jax.sharding.Sharding | None = None) -
       value.dtype,
       sharding=target_sharding if target_sharding is not None else getattr(value, "sharding", None),
   )
-
-
-def _row_and_mask(payload: abstract_engine.RLTrainerPayload) -> tuple[jax.Array, jax.Array]:
-  """Returns the `[batch, seq]` model row and its mask, prompt part then completion part.
-
-  The two parts are not equal in size and the prompt one can be empty.
-  `RLTrainerPayload` is prompt/completion-split, and concatenating is
-  uniform across both of Tunix's assemblers rather than a special case for either:
-  `PaddedBatchAssembler` fills `[B, P]` and `[B, C]`, while `SequencePackedBatchAssembler`
-  puts the entire packed row in the completion part and leaves the prompt zero-width
-  (`to_rl_trainer_payload` in `tunix/experimental/orchestrator/batch_assembly.py`).
-  """
-  parts = [jnp.asarray(payload.prompt_ids), jnp.asarray(payload.completion_ids)]
-  masks = [
-      jnp.ones_like(part) if mask is None else jnp.asarray(mask).astype(jnp.int32)
-      for part, mask in zip(parts, (payload.prompt_mask, payload.completion_mask))
-  ]
-  return jnp.concatenate(parts, axis=-1), jnp.concatenate(masks, axis=-1).astype(jnp.int32)
-
-
-def _aligned(field: Any, name: str, width: int) -> jax.Array | None:
-  """Returns `field` as an array, or None, having checked it spans the whole model row.
-
-  Tunix documents `segment_ids` and `segment_positions` as `[B, T]` *or* `[B, C]`, and only
-  the packed assembler ever sets them -- where the prompt part is zero-width, so the two
-  widths coincide. A caller that supplies a completion-width array against a non-empty
-  prompt would otherwise have it silently broadcast or truncated against the full row.
-  """
-  if field is None:
-    return None
-  array = jnp.asarray(field)
-  if array.shape[-1] != width:
-    raise ValueError(
-        f"{name} has width {array.shape[-1]} but the model row is {width} wide. Tunix sets "
-        f"{name} only on the packed path, where `prompt_ids` is zero-width and the two agree; "
-        "a completion-width array cannot be aligned against a non-empty prompt."
-    )
-  return array
-
-
-def router_replay_gen_model_input_fn(payload: abstract_engine.RLTrainerPayload) -> dict[str, Any]:
-  """Adapts Tunix's `RLTrainerPayload` into router_replay_loss_fn's kwargs.
-
-  Output keys are unpacked directly as `loss_fn(model, **kwargs)` by
-  `_fwd_bwd_kernel`, so they must match the loss function's parameter names --
-  they are not nested inside a `data` dict.
-
-  Args:
-    payload: A Tunix `RLTrainerPayload`. Its `routed_experts` is the routing the rollout
-      actually took; it reaches the model under the model-side name
-      `forced_routed_experts`, overriding the gate. `-1` (Tunix's `UNSET_ROUTED_EXPERT`)
-      marks a padded slot, which is the sentinel MaxText's decoder blocks already expect.
-      See `check_forced_routing_support` in `maxtext.configs.types` for which of them do.
-
-  Returns:
-    `inputs`, `inputs_position`, `inputs_segmentation`, `targets`,
-    `targets_segmentation`, and (when present) `forced_routed_experts`.
-  """
-  token_ids, token_mask = _row_and_mask(payload)
-  width = token_ids.shape[-1]
-  segment_ids = _aligned(payload.segment_ids, "segment_ids", width)
-  segment_positions = _aligned(payload.segment_positions, "segment_positions", width)
-  if segment_ids is None:
-    segment_ids = token_mask
-
-  if segment_positions is not None:
-    positions = segment_positions.astype(jnp.int32)
-  else:
-    # Rows are left-padded prompt + right-padded completion, so a plain arange would put
-    # the first real token at a nonzero RoPE position, shifting every token away from the
-    # rollout that produced the routing. Count real tokens instead, restarting at each
-    # segment -- otherwise the second sequence in a packed row is rotated by the length of
-    # the first. `cummax` carries each segment's starting count forward to subtract off.
-    # The count is exclusive -- real tokens strictly *before* each index, not up to and
-    # including it -- because it is sampled at each segment's first index to get the
-    # pre-segment total. An inclusive count only equals that total when the first slot of
-    # the segment is real; when it is padding the count has not yet incremented and every
-    # position in the segment comes out one too high. The difference below is non-negative
-    # by construction, so it needs no clamp.
-    real = (token_mask != 0).astype(jnp.int32)
-    preceding = jnp.cumsum(real, axis=-1) - real
-    starts = jnp.concatenate(
-        [jnp.ones((segment_ids.shape[0], 1), dtype=bool), segment_ids[:, 1:] != segment_ids[:, :-1]], axis=-1
-    )
-    # `lax.cummax` takes an XLA dimension number, so it rejects the `axis=-1` used
-    # everywhere else here. `jnp.cumulative_max` would canonicalize it but is not in the
-    # pinned JAX.
-    segment_start_count = jax.lax.cummax(jnp.where(starts, preceding, -1), axis=preceding.ndim - 1)
-    positions = (preceding - segment_start_count).astype(jnp.int32)
-
-  # `targets` is a roll(-1), so position i predicts token i+1 and the weight at i is the
-  # mask of that *target*: token_mask shifted left by one. Applied unshifted, a packed
-  # segment's last prompt slot -- the position that predicts its first completion token --
-  # carries the prompt's 0, so that token is never scored and the segment trains on
-  # completion tokens 2..N. The shifted and unshifted forms agree wherever segment_ids fell
-  # back to token_mask, which is why only a payload supplying both can tell them apart.
-  # TODO(mazumdera): on the padded path token_mask spans the prompt, so the prompt is
-  # scored. Whether router replay intends that is undocumented.
-  targets_segmentation = jnp.roll(token_mask, -1, axis=-1)
-  # roll(-1) wraps token 0 into the last position, which is not its real next token, so
-  # mask that position out. Same at every packed segment end: the next token there
-  # belongs to a different sequence.
-  targets_segmentation = targets_segmentation.at[:, -1].set(0)
-  same_segment = segment_ids[:, :-1] == segment_ids[:, 1:]
-  targets_segmentation = targets_segmentation.at[:, :-1].multiply(same_segment.astype(token_mask.dtype))
-
-  kwargs = {
-      "inputs": token_ids,
-      "inputs_position": positions,
-      "inputs_segmentation": segment_ids,
-      "targets": jnp.roll(token_ids, -1, axis=-1),
-      "targets_segmentation": targets_segmentation,
-  }
-  routed_experts = getattr(payload, "routed_experts", None)
-  if routed_experts is not None:
-    kwargs["forced_routed_experts"] = jnp.asarray(routed_experts)
-  return kwargs
-
-
-def make_router_replay_loss_fn(
-    config: pyconfig.HyperParameters, dropout_rng: jax.Array | None = None
-) -> Callable[..., Any]:
-  """Builds a loss fn with the flat kwarg names router_replay_gen_model_input_fn
-
-  produces, wrapping train.loss_fn's `(model, config, data, ...)` calling
-  convention so the pair can be used together via `with_gen_model_input_fn` +
-  `with_loss_fn` (see `_fwd_bwd_kernel`'s `loss_callable(mdl, **b)` call).
-
-  Args:
-    config: The MaxText config to pass through to `train.loss_fn`.
-    dropout_rng: Required when `config.enable_dropout` is set.
-
-  Returns:
-    A callable `(model, inputs, inputs_position, inputs_segmentation,
-    targets, targets_segmentation, forced_routed_experts=None)` suitable for
-    `MaxTextTrainingEngine.with_loss_fn`.
-
-  Raises:
-    ValueError: If dropout is enabled but no `dropout_rng` was supplied.
-  """
-  if config.enable_dropout and dropout_rng is None:
-    raise ValueError(
-        "make_router_replay_loss_fn requires a dropout_rng when"
-        " config.enable_dropout is set; pass one, or set enable_dropout=False"
-        " for router replay."
-    )
-
-  def router_replay_loss_fn(
-      model,
-      inputs,
-      inputs_position,
-      inputs_segmentation,
-      targets,
-      targets_segmentation,
-      forced_routed_experts=None,
-  ):
-    data = {
-        "inputs": inputs,
-        "inputs_position": inputs_position,
-        "inputs_segmentation": inputs_segmentation,
-        "targets": targets,
-        "targets_segmentation": targets_segmentation,
-    }
-    if forced_routed_experts is not None:
-      data["forced_routed_experts"] = forced_routed_experts
-    return maxtext_train.loss_fn(model, config, data, dropout_rng=dropout_rng, params=None, is_train=True)
-
-  return router_replay_loss_fn
 
 
 def _profiled_step(name: str, control_profile: bool = False) -> Callable[..., Any]:
@@ -707,6 +549,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
       mesh: jax.sharding.Mesh | None = None,
       wrap_with_tunix_adapter: bool = False,
       tokenizer_pad_id: int | None = None,
+      checkpoint_multiprocessing_options: ocp.options.MultiprocessingOptions | None = None,
   ) -> None:
     """Initializes the MaxText trainer state and sharded model.
 
@@ -720,6 +563,10 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
         `wrap_with_tunix_adapter` is True: without it the adapter has no `segment_ids` to synthesize when
         Tunix supplies none, MaxText falls back to causal-only masking, and pad positions are attended to --
         silently corrupting trainer log-probs on every batch.
+      checkpoint_multiprocessing_options: Orbax multiprocessing options for every checkpoint this engine
+        saves or restores (including `load_parameters_path`), e.g. to scope barriers and the primary host
+        to the processes of `mesh` when they share a `jax.distributed` world with processes that never
+        checkpoint. None keeps Orbax's all-process defaults.
 
     Raises:
       TypeError: If training_config is not a pyconfig.HyperParameters instance.
@@ -768,6 +615,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
       )
     self._config = training_config
     self._mesh = mesh
+    self._checkpoint_multiprocessing_options = checkpoint_multiprocessing_options
     self._init_rng = jax.random.PRNGKey(training_config.init_weights_seed)
     self._loss_fn: Callable[..., Any] | None = None
     self._fwd_only_fn: Callable[..., Any] | None = None
@@ -859,6 +707,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     self._checkpoint_manager = checkpointing.CheckpointManager(
         checkpoint_dir=self._checkpoint_dir(),
         config=self._config,
+        multiprocessing_options=self._checkpoint_multiprocessing_options,
     )
     self._metrics_recorder = metrics_module.MetricsRecorder()
     self._eval_metrics_recorder = metrics_module.MetricsRecorder(mode=metrics_module.Mode.EVAL)
@@ -873,13 +722,13 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     self._target_state: Any = None
     self._use_weight_converter = bool(self._config.use_weight_converter)
     self._rollout_backend = self._config.rollout_backend
+    self._weight_sync_manifest_check = bool(self._config.weight_sync_manifest_check)
+    self._manifest_check_skipped_logged = False
     rollout_tp = resolve_rollout_tp(self._config)
     kv_tp = self._config.kv_tp_size or rollout_tp
     moe_tp = self._config.moe_mlp_tp_size or rollout_tp
     prefuse_moe = resolve_prefuse_moe_weights(self._config)
     if self._use_weight_converter:
-      from maxtext.integration.vllm.weight_converter import WeightConverter  # pylint: disable=g-import-not-at-top,import-outside-toplevel
-
       self._weight_converter = WeightConverter(
           config=self._config,
           tp=rollout_tp,
@@ -899,6 +748,9 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
 
   def _build_model(self, wrap_with_tunix_adapter: bool, tokenizer_pad_id: int | None) -> Any:
     """Returns the model to train, adopting a mesh when this engine was given none."""
+    # `from_pretrained` restores through the Orbax v0 API, which takes the v0 options.
+    mp_options = self._checkpoint_multiprocessing_options
+    mp_options = None if mp_options is None else mp_options.v0()
     # Built under the logical axis rules, which some layers check at `__init__` (Tokamax ring
     # attention validates its sequence sharding there), and with any caller's `jax.set_mesh`
     # cleared: under a set mesh, `nnx.eval_shape` in `create_nnx_abstract_model` re-derives each
@@ -912,6 +764,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
           rng_key=self._init_rng,
           wrap_with_tunix_adapter=wrap_with_tunix_adapter,
           tokenizer_pad_id=tokenizer_pad_id,
+          multiprocessing_options=mp_options,
       )
     # `from_pretrained` returns `(model, mesh)` only when it had to derive the mesh itself. Adopt the
     # derived one so `self._model` is always a module and `compile()` can still build shardings.
@@ -1179,6 +1032,10 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
       return f"state[{_MODEL_STATE_KEY!r}] is not the model's own state"
     return None
 
+  def _active_model(self) -> Any:
+    """Returns the model bound to `self._state` when present, else `self._model`."""
+    return getattr(self._state, _MODEL_STATE_KEY, self._model) if self._state is not None else self._model
+
   def _refresh_pure_state(self) -> None:
     """Re-reads the model and train state as pure `nnx.State`, and caches both.
 
@@ -1190,7 +1047,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     """
     if self._state is None:
       self._state = train_state_nnx.TrainStateNNX(self._model, self._optimizer)
-    model = getattr(self._state, _MODEL_STATE_KEY, self._model)
+    model = self._active_model()
     self._state_graphdef, state_pure = nnx.split(self._state)
     self._model_graphdef, params_pure, rest_pure = nnx.split(model, nnx.Param, ...)
 
@@ -1580,10 +1437,11 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
         grads = maxtext_utils.apply_gradient_clipping(grads, None, self._config.gradient_clipping_threshold)
       local_state = nnx.merge(self._state_graphdef, state_pure, copy=True)
       if isinstance(local_state, train_state_nnx.TrainStateNNX):
+        sr_seed = self._config.init_weights_seed if self._config.param_update_stochastic_rounding else None
         if self._config.skip_step_on_spikes:
-          local_state.apply_gradients(grads, loss=mean_loss, grad_norm=grad_norm)
+          local_state.apply_gradients(grads, loss=mean_loss, grad_norm=grad_norm, stochastic_rounding_seed=sr_seed)
         else:
-          local_state.apply_gradients(grads)
+          local_state.apply_gradients(grads, stochastic_rounding_seed=sr_seed)
       _, new_state_pure = nnx.split(local_state)
       if self._config.skip_step_on_spikes and _OPTIMIZER_STATE_KEY in new_state_pure:
         opt_state = nnx.to_pure_dict(new_state_pure[_OPTIMIZER_STATE_KEY])["opt_state"]
@@ -1665,9 +1523,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
   def _prepare_batch(self, payload: Any) -> Any:
     """Maps a payload to the inputs the loss function is called with."""
     if self._gen_model_input_fn is not None:
-      if dataclasses.is_dataclass(payload) and "metadata" in payload.__dataclass_fields__:
-        payload = dataclasses.replace(payload, metadata={})
-      return self._gen_model_input_fn(payload)
+      return self._gen_model_input_fn(_strip_metadata(payload))
 
     if dataclasses.is_dataclass(payload):
       return {
@@ -1828,7 +1684,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     self._settle_state()
     self._refresh_pure_state()
     state_pure = self._read_state_pure()
-    params_pure, rest_pure = self._read_model_pure(getattr(self._state, _MODEL_STATE_KEY, self._model))
+    params_pure, rest_pure = self._read_model_pure(self._active_model())
     self._freeze_mask_for(params_pure)
 
     def fwd_bwd(params, rest, dynamic):
@@ -2006,21 +1862,6 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
       compiler_options: Optional dictionary of compilation options passed to XLA compiler.
     """
 
-    def _resolve_dummy_routed_experts(data: Any) -> Any:
-      if not isinstance(data, abstract_engine.RLTrainerPayload):
-        return data
-      routed_experts = data.routed_experts
-      if routed_experts is None or routed_experts.size != 0:
-        return data
-      num_layers = self._config.num_decoder_layers
-      top_k = self._config.num_experts_per_tok
-      batch_size, seq_len = routed_experts.shape[:2]
-      expanded = np.zeros(
-          (batch_size, seq_len, num_layers, top_k),
-          dtype=routed_experts.dtype,
-      )
-      return dataclasses.replace(data, routed_experts=expanded)
-
     # Recorded even when compilation is deferred: it is what tells `fwd_bwd` the caller
     # wants the compiled path at all. Engines that never call `compile` stay eager.
     self._compile_requested = True
@@ -2037,7 +1878,11 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
       )
       return
 
-    dummy_data = _resolve_dummy_routed_experts(dummy_data)
+    if isinstance(dummy_data, abstract_engine.RLTrainerPayload):
+      # Keep lazy: Tunix-free unit tests (e.g. model_sharding_test) import this module without tunix.dist_rl.train.
+      from tunix.dist_rl.train import abstract_trainer  # pylint: disable=import-outside-toplevel
+
+      dummy_data = abstract_trainer.resolve_dummy_routed_experts(self, dummy_data)
     compiled = self.compile_kernels(dummy_data, compiler_options)
     self._compiled_fwd_bwd = compiled["fwd_bwd"]
     self._compiled_accumulate = compiled["accumulate"]
@@ -2079,8 +1924,8 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
   def _mesh_avals(self, tree: Any) -> Any:
     """Turns array leaves into `ShapeDtypeStruct`s on their mesh shardings."""
     if self._mesh is None:
-      return jax.tree.map(_to_aval, tree)
-    return jax.tree.map(lambda leaf: _to_aval(leaf, self._mesh_sharding(leaf)), tree)
+      return jax.tree.map(to_aval, tree)
+    return jax.tree.map(lambda leaf: to_aval(leaf, self._mesh_sharding(leaf)), tree)
 
   def _batch_avals(self, dynamic_batch: Any) -> Any:
     """Turns dynamic batch leaves into `ShapeDtypeStruct`s on the engine's input data shardings.
@@ -2090,8 +1935,8 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     mesh shardings explicitly.
     """
     if self._mesh is None:
-      return jax.tree.map(_to_aval, dynamic_batch)
-    return jax.tree.map(_to_aval, dynamic_batch, self._batch_data_shardings(dynamic_batch))
+      return jax.tree.map(to_aval, dynamic_batch)
+    return jax.tree.map(to_aval, dynamic_batch, self._batch_data_shardings(dynamic_batch))
 
   def _compile_eval(self, dummy_data: abstract_engine.TrainerPayload, compiler_options: dict[str, Any] | None) -> None:
     """Compiles the forward-only eval kernel, so the first `eval_step` does not stall on XLA.
@@ -2103,7 +1948,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     """
     dynamic_batch, static_batch = _split_static_and_dynamic(self._prepare_batch(dummy_data))
     self._compile_eval_for_batch(dynamic_batch, static_batch)
-    params_pure, rest_pure = self._read_model_pure(getattr(self._state, _MODEL_STATE_KEY, self._model))
+    params_pure, rest_pure = self._read_model_pure(self._active_model())
     with self._sharding_ctx():
       # `_compile_eval_for_batch` leaves the jitted wrapper here; lowering it replaces it with
       # what it compiles to, which is what `eval_step` then dispatches through.
@@ -2141,7 +1986,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     self._compile_for_batch(dynamic_batch, static_batch)
 
     state_aval = self._mesh_avals(self._read_state_pure())
-    params_pure, rest_pure = self._read_model_pure(getattr(self._state, _MODEL_STATE_KEY, self._model))
+    params_pure, rest_pure = self._read_model_pure(self._active_model())
     params_aval = self._mesh_avals(params_pure)
     rest_aval = self._mesh_avals(rest_pure)
     batch_aval = self._batch_avals(dynamic_batch)
@@ -2192,7 +2037,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
 
     if self._state is None:
       self._state = train_state_nnx.TrainStateNNX(self._model, self._optimizer)
-    model = getattr(self._state, _MODEL_STATE_KEY, self._model)
+    model = self._active_model()
     if not isinstance(model, nnx.Module):
       raise TypeError("MaxTextTrainingEngine requires an NNX model (flax.nnx.Module), got" f" {type(model).__name__}")
 
@@ -2364,7 +2209,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     """
     batch = self._prepare_batch(payload)
 
-    model = getattr(self._state, "model", self._model) if self._state is not None else self._model
+    model = self._active_model()
     if not isinstance(model, nnx.Module):
       raise TypeError("MaxTextTrainingEngine requires an NNX model (flax.nnx.Module), got" f" {type(model).__name__}")
 
@@ -2412,7 +2257,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     """
     if self._state is None:
       self._state = train_state_nnx.TrainStateNNX(self._model, self._optimizer)
-    model = getattr(self._state, _MODEL_STATE_KEY, self._model)
+    model = self._active_model()
     if not isinstance(model, nnx.Module):
       raise TypeError("MaxTextTrainingEngine requires an NNX model (flax.nnx.Module), got" f" {type(model).__name__}")
     return model
@@ -2472,8 +2317,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     if self._fwd_only_fn is None:
       raise ValueError("MaxTextTrainingEngine.fwd_only needs a callback: call with_fwd_only_fn() first.")
     model = self._live_model()
-    if dataclasses.is_dataclass(payload) and "metadata" in payload.__dataclass_fields__:
-      payload = dataclasses.replace(payload, metadata={})
+    payload = _strip_metadata(payload)
     signature = _batch_signature(payload, {})
 
     # Bound the dispatch queue as every other entry point does. Not a correctness
@@ -2690,7 +2534,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
 
   def _get_trainable_params_state(self) -> Any:
     """Extracts pure parameter weights from the model, excluding optimizer and RNG state."""
-    model = getattr(self._state, "model", None) if self._state is not None else self._model
+    model = self._active_model()
     if isinstance(model, nnx.Module):
       return nnx.state(model, nnx.Param)
     return self.model
@@ -2702,6 +2546,25 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
       target_state: The target state pytree from the rollout worker.
     """
     self._target_state = target_state
+
+  def _check_weight_sync_spec(self, converted_state: Any, timer: _StepTimer) -> list[str]:
+    """Returns weight spec mismatches against `_target_state`, or `[]` when disabled or skipped."""
+    timer.timings["manifest_check_s"] = 0.0
+    if not self._weight_sync_manifest_check:
+      return []
+    if self._target_state is None:
+      if not self._manifest_check_skipped_logged:
+        logging.warning(
+            "weight_sync_manifest_check is enabled, but target_state is None; skipping sampler weight spec check."
+        )
+        self._manifest_check_skipped_logged = True
+      return []
+    with timer.measure("manifest_check_s"):
+      ns = weights.Names.MAXTEXT if self._rollout_backend == "maxtext" else weights.Names.HF
+      return weights.spec_mismatches(
+          weights.leaf_specs(converted_state, names=ns),
+          weights.leaf_specs(self._target_state, names=ns),
+      )
 
   def prepare_weight_sync(
       self,
@@ -2771,6 +2634,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
           if self._use_weight_converter:
             converted_state = self._weight_converter.convert(params_state, target_state=self._target_state)
           else:
+            # Cast floating-point parameters to bfloat16 before unscanning and staging.
             params_state = jax.tree_util.tree_map(
                 lambda x: x.astype(jnp.bfloat16) if hasattr(x, "dtype") and jnp.issubdtype(x.dtype, jnp.floating) else x,
                 params_state,
@@ -2786,6 +2650,12 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
               converted_state = params_state
 
           del params_state
+
+        problems = self._check_weight_sync_spec(converted_state, timer)
+        if problems:
+          # Drop local reference before raising so traceback frames do not pin the converted tree.
+          del converted_state
+          raise weights.PlanError("weight_spec_mismatch", problems)
 
         # 3. Bind parameters to the Raiden transport. Construct the synchronizer
         # once, matching the persistent-instance-per-cycle pattern the rebind
@@ -2825,13 +2695,14 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
         )
         logging.info(
             "TRAINER_WEIGHT_SYNC_TIMING step=prepare_weight_sync train_step=%d transport=%s"
-            " throttler_wait_s=%.3f purge_buffers_s=%.3f convert_s=%.3f bind_s=%.3f d2h_s=%.3f"
+            " throttler_wait_s=%.3f purge_buffers_s=%.3f convert_s=%.3f manifest_check_s=%.3f bind_s=%.3f d2h_s=%.3f"
             " checksum_s=%.3f metadata_s=%.3f total_s=%.3f work_units=%d variables=%d",
             self.train_step,
             staging_transport,
             timer.timings["throttler_wait_s"],
             timer.timings["purge_buffers_s"],
             timer.timings["convert_s"],
+            timer.timings["manifest_check_s"],
             timer.timings["bind_s"],
             timer.timings["d2h_s"],
             timer.timings["checksum_s"],
@@ -2877,19 +2748,41 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     return True
 
   def _purge_raiden_buffers(self) -> int:
-    """Drops the converted tree bound to the Raiden synchronizer from the last round.
+    """Drops the converted tree bound to the Raiden synchronizer.
 
-    `bind()` keeps references to the converted arrays until the next `bind()`, so without this
-    the previous round's tree stays alive while the next one is converted.
+    `bind()` keeps references to the converted arrays until the next `bind()`,
+    so without this the previous round's tree stays alive while the next one is
+    converted. Staged `jax.Array` buffers not aliased by live model parameters
+    are freed directly via `.delete()` rather than running `gc.collect()`.
 
     Returns:
       The number of array references released.
     """
     if self._raiden_sync is None:
       return 0
+    staged_arrays: list[jax.Array] = []
+    for arr in self._raiden_sync.arrays:
+      raw = arr.get_value() if isinstance(arr, nnx.Variable) else arr
+      if isinstance(raw, jax.Array) and not raw.is_deleted():
+        staged_arrays.append(raw)
     released = self._raiden_sync.release_buffers()
-    if released:
-      gc.collect()
+    if staged_arrays:
+      live_ids: set[int] = set()
+      for tree in (self._params_pure, self._get_trainable_params_state()):
+        if tree is None:
+          continue
+        leaves = jax.tree_util.tree_leaves(tree, is_leaf=lambda x: isinstance(x, nnx.Variable))
+        for leaf in leaves:
+          val = leaf.get_value() if isinstance(leaf, nnx.Variable) else leaf
+          live_ids.add(id(val))
+      seen_ids: set[int] = set()
+      for raw in staged_arrays:
+        obj_id = id(raw)
+        if obj_id in live_ids or obj_id in seen_ids:
+          continue
+        seen_ids.add(obj_id)
+        if not raw.is_deleted():
+          raw.delete()
     return released
 
   def close(self) -> None:

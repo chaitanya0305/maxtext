@@ -22,6 +22,7 @@ are not marked.
 
 import contextlib
 import gc
+import inspect
 import os
 import sys
 import unittest
@@ -29,19 +30,22 @@ import warnings
 import pytest
 
 # For explicit CPU-only test runs (e.g., local `JAX_PLATFORMS=cpu pytest ...`), skip post-HLO
-# LLVM backend optimization passes and 32-way parallel codegen splitting unless the caller already
-# configured those flags. Never applied when JAX_PLATFORMS is unset or targets TPU/GPU, and only
-# active inside pytest (never production runs).
+# LLVM backend optimization passes, 32-way parallel codegen splitting, and Eigen multi-threading
+# unless the caller already configured those flags. Never applied when JAX_PLATFORMS is unset or
+# targets TPU/GPU, and only active inside pytest (never production runs).
 _CPU_TEST_XLA_DEFAULTS = (
     ("--xla_backend_optimization_level", "0"),
     ("--xla_llvm_disable_expensive_passes", "true"),
     ("--xla_cpu_parallel_codegen_split_count", "1"),
+    ("--xla_cpu_multi_thread_eigen", "false"),
 )
 if os.getenv("JAX_PLATFORMS", "").lower() == "cpu":
   _existing_xla_flags = os.environ.get("XLA_FLAGS", "")
   _missing_xla_flags = [f"{flag}={value}" for flag, value in _CPU_TEST_XLA_DEFAULTS if flag not in _existing_xla_flags]
   if _missing_xla_flags:
     os.environ["XLA_FLAGS"] = f"{_existing_xla_flags} {' '.join(_missing_xla_flags)}".strip()
+  for _thread_env in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_thread_env, "1")
 
 warnings.filterwarnings(
     "ignore", message="builtin type swigvarlink has no __module__ attribute", category=DeprecationWarning
@@ -143,7 +147,7 @@ if is_decoupled():
 
 
 GCP_MARKERS = {"external_serving", "external_training"}
-HARDWARE_MARKERS = {"tpu_only", "gpu_only", "cpu_only"}
+HARDWARE_MARKERS = {"tpu_only", "tpu7x_only", "gpu_only", "cpu_only"}
 
 
 def _has_tpu_backend_support() -> bool:
@@ -164,21 +168,46 @@ def _has_tpu_backend_support() -> bool:
     return False
 
 
+_FRAMEWORK_TESTCASE_MODULES = frozenset({"unittest.case", "absl.testing.absltest", "absl.testing.parameterized"})
+
+
+def _defines_custom_class_hook(base, name: str) -> bool:
+  """Returns whether `base` directly defines a non-framework `setUpClass` or `tearDownClass` hook.
+
+  Unwraps `@absltest.skipThisClass`'s `replacement_setupclass` wrapper (defined in
+  `absl.testing.absltest`) so a stateless `@absltest.skipThisClass` base does not pin its concrete
+  subclasses to one `xdist_group`, while one shadowing a custom `setUpClass` stays grouped.
+  """
+  attr = base.__dict__.get(name)
+  while attr is not None:
+    func = getattr(attr, "__func__", attr)
+    if (getattr(func, "__module__", None) or "") not in _FRAMEWORK_TESTCASE_MODULES:
+      return True
+    if not inspect.isfunction(func):
+      return False
+    attr = inspect.getclosurevars(func).nonlocals.get("shadowed_setupclass")
+  return False
+
+
 def _has_shared_class_fixture(item) -> bool:
   """Returns whether `item` belongs to a class with shared class-level setup/teardown or fixtures.
 
-  Excludes autouse class-scoped fixtures defined in this conftest (such as
-  `restore_jax_prng_and_libtpu_env_for_class`), so stateless test classes like
-  `TrainCompile` remain ungrouped and fan out freely across workers and shards.
+  Excludes framework-default `setUpClass`/`tearDownClass` hooks (such as `absltest.TestCase.setUpClass`
+  in `absl-py` and stateless `@absltest.skipThisClass` wrappers) and autouse class-scoped fixtures
+  defined in this conftest (such as `restore_jax_prng_and_libtpu_env_for_class`), so stateless test
+  classes like `TrainCompile` remain ungrouped and fan out freely across workers and shards.
   """
   cls = getattr(item, "cls", None)
   if cls is None:
     return False
   if issubclass(cls, unittest.TestCase):
-    if getattr(cls.setUpClass, "__func__", None) is not unittest.TestCase.setUpClass.__func__:
-      return True
-    if getattr(cls.tearDownClass, "__func__", None) is not unittest.TestCase.tearDownClass.__func__:
-      return True
+    for base in cls.__mro__:
+      if base is unittest.TestCase:
+        break
+      if (getattr(base, "__module__", None) or "") in _FRAMEWORK_TESTCASE_MODULES:
+        continue
+      if _defines_custom_class_hook(base, "setUpClass") or _defines_custom_class_hook(base, "tearDownClass"):
+        return True
   elif callable(getattr(cls, "setup_class", None)) or callable(getattr(cls, "teardown_class", None)):
     return True
   fixtureinfo = getattr(item, "_fixtureinfo", None)
@@ -208,7 +237,11 @@ def pytest_collection_modifyitems(config, items):
   - Auto-assign `xdist_group` to classes with `setUpClass` or test-defined class fixtures.
   """
 
-  changed_tests = get_changed_tests()  # set[(file_path, test_name)]
+  # Only compute changed tests via git when `-m` actually references `newly_added`, avoiding
+  # redundant (or concurrent xdist-worker) `git fetch` calls on shallow checkouts such as
+  # scheduled runs and `decoupled_tests`.
+  markexpr = config.getoption("markexpr", default="") or ""
+  changed_tests = get_changed_tests() if "newly_added" in markexpr else set()
   if changed_tests:
     for item in items:
       # Matches the def name too, so absl parameterized tests (collected as test_x_bf16 or test_x0) are marked.
@@ -274,6 +307,7 @@ def pytest_configure(config):
   for m in [
       "gpu_only: tests that require GPU hardware",
       "tpu_only: tests that require TPU hardware",
+      "tpu7x_only: tests that require TPU7x hardware",
       "cpu_only: tests that require CPU-only environment (skipped on active accelerator hardware)",
       "tpu_backend: tests that require a TPU-enabled JAX install (TPU PJRT plugin), but not TPU hardware",
       "external_serving: JetStream / serving / decode server components",
@@ -287,18 +321,35 @@ def pytest_configure(config):
   class_split.pytest_configure(config)
 
 
+def _reset_jax_compilation_cache():
+  """Resets JAX's latched persistent compilation cache state so config changes take effect."""
+  # JAX latches _cache_checked / _cache_used / _cache_initialized / _cache on first compile
+  # (jax._src.compilation_cache), so updating jax_enable_compilation_cache or
+  # jax_compilation_cache_dir alone has no effect until reset_cache() clears that state.
+  try:
+    from jax.experimental.compilation_cache import compilation_cache  # pylint: disable=import-outside-toplevel
+  except Exception:  # pylint: disable=broad-exception-caught
+    return
+  reset_fn = getattr(compilation_cache, "reset_cache", None)
+  if reset_fn is not None:
+    reset_fn()
+
+
 @pytest.fixture(autouse=True, scope="module")
 def clear_jax_compilation_cache():
   """Clears JAX in-memory compilation caches and forces GC when a worker leaves a test module.
 
   Runs on every backend. xdist workers are long-lived processes that interleave many modules, so
   this bounds how much jit/tracing cache a worker carries forward, at the cost of re-compiles when
-  it returns to a module. Intra-module cache reuse is preserved; the persistent on-disk cache is
-  not touched. This caps cache growth; it does not reclaim memory a worker holds for other reasons.
+  it returns to a module. Intra-module cache reuse is preserved; the persistent on-disk cache
+  (`JAX_COMPILATION_CACHE_DIR`) files are not touched, while latched persistent-cache module state
+  is reset so the next test module can opt out of or redirect the cache cleanly. This caps cache
+  growth; it does not reclaim memory a worker holds for other reasons.
   """
   yield
   try:
     jax.clear_caches()
+    _reset_jax_compilation_cache()
     gc.collect()
   except Exception:  # pylint: disable=broad-exception-caught
     pass
@@ -315,11 +366,13 @@ def restore_jax_remove_size_one_mesh_axis_from_type():
 
 @contextlib.contextmanager
 def _restore_jax_prng_and_libtpu_env():
-  """Saves and restores global JAX PRNG/Shardy/effort config and LIBTPU_INIT_ARGS across a scope."""
+  """Saves and restores global JAX PRNG/Shardy/effort/cache config and LIBTPU_INIT_ARGS across a scope."""
   previous_prng = getattr(jax.config, "jax_default_prng_impl", None)
   previous_shardy = getattr(jax.config, "jax_use_shardy_partitioner", None)
   previous_opt_level = getattr(jax.config, "jax_optimization_level", None)
   previous_mem_level = getattr(jax.config, "jax_memory_fitting_level", None)
+  previous_cache_enabled = getattr(jax.config, "jax_enable_compilation_cache", None)
+  previous_cache_dir = getattr(jax.config, "jax_compilation_cache_dir", None)
   previous_libtpu = os.environ.get("LIBTPU_INIT_ARGS")
   try:
     yield
@@ -332,6 +385,18 @@ def _restore_jax_prng_and_libtpu_env():
       jax.config.update("jax_optimization_level", previous_opt_level)
     if previous_mem_level is not None and getattr(jax.config, "jax_memory_fitting_level", None) != previous_mem_level:
       jax.config.update("jax_memory_fitting_level", previous_mem_level)
+    cache_changed = False
+    if (
+        previous_cache_enabled is not None
+        and getattr(jax.config, "jax_enable_compilation_cache", None) != previous_cache_enabled
+    ):
+      jax.config.update("jax_enable_compilation_cache", previous_cache_enabled)
+      cache_changed = True
+    if getattr(jax.config, "jax_compilation_cache_dir", None) != previous_cache_dir:
+      jax.config.update("jax_compilation_cache_dir", previous_cache_dir)
+      cache_changed = True
+    if cache_changed:
+      _reset_jax_compilation_cache()
     if previous_libtpu is None:
       os.environ.pop("LIBTPU_INIT_ARGS", None)
     else:
@@ -362,6 +427,18 @@ def handle_skip_on_tpu7x(request):
       is_tpu7x = False
     if is_tpu7x:
       pytest.skip("Skipped: test is marked skip_on_tpu7x (unsupported or under investigation on TPU7x)")
+
+
+@pytest.fixture(autouse=True)
+def handle_tpu7x_only(request):
+  """Dynamically skip tests marked with tpu7x_only if not running on TPU7x."""
+  if request.node.get_closest_marker("tpu7x_only"):
+    try:
+      is_tpu7x = any("TPU7x" in d.device_kind for d in jax.devices())
+    except Exception:  # pylint: disable=broad-exception-caught
+      is_tpu7x = False
+    if not is_tpu7x:
+      pytest.skip("Skipped: test is marked tpu7x_only (requires TPU7x hardware)")
 
 
 @pytest.fixture(autouse=True)

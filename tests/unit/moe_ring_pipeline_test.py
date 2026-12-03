@@ -48,9 +48,9 @@ from tests.utils.test_helpers import get_post_train_test_config_path, get_test_c
 
 _NUM_EXPERTS = 8
 _TOP_K = 2
-_EMB = 128
-_MLP = 128
-_SEQ = 32
+_EMB = 64
+_MLP = 64
+_SEQ = 16
 _BARRIER_TIE = moe.barrier_tie
 _COLLECTIVES = ("all-gather", "all-reduce", "reduce-scatter", "all-to-all", "collective-permute")
 
@@ -280,16 +280,39 @@ def _run_layer_and_grads(
     moe_chunk_barrier: bool | None = None,
 ):
   """Runs forward + backward wrt `params` (`gate`, `wi_0`, `wi_1`, `wo`) and `x`, returning host values and diagnostics."""
+  if shared_params is not None:
+    # Build abstractly outside `jax.set_mesh` so logical axis names on Variables don't trip NamedSharding checks;
+    # fall back to concrete init if `rest` holds non-Param array state (e.g. routed_bias or random routing RNGs).
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      abs_model = nnx.eval_shape(
+          lambda: _build_moe(
+              cfg,
+              mesh,
+              force_mode=force_mode,
+              force_dropless=force_dropless,
+              moe_chunk_barrier=moe_chunk_barrier,
+          )
+      )
+    abs_graphdef, _, abs_rest = nnx.split(abs_model, nnx.Param, ...)
+    rest_is_static = not any(isinstance(v, jax.ShapeDtypeStruct) for v in jax.tree_util.tree_leaves(abs_rest))
+  else:
+    abs_graphdef, abs_rest, rest_is_static = None, None, False
+
   with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
-    model = _build_moe(
-        cfg,
-        mesh,
-        force_mode=force_mode,
-        force_dropless=force_dropless,
-        moe_chunk_barrier=moe_chunk_barrier,
-    )
-    graphdef, init_params, rest = nnx.split(model, nnx.Param, ...)
-    params = init_params if shared_params is None else shared_params
+    if shared_params is not None and rest_is_static:
+      graphdef, params, rest = abs_graphdef, shared_params, abs_rest
+    else:
+      model = nnx.jit(
+          lambda: _build_moe(
+              cfg,
+              mesh,
+              force_mode=force_mode,
+              force_dropless=force_dropless,
+              moe_chunk_barrier=moe_chunk_barrier,
+          )
+      )()
+      graphdef, init_params, rest = nnx.split(model, nnx.Param, ...)
+      params = init_params if shared_params is None else shared_params
 
     def loss_fn(p, act):
       m = nnx.merge(graphdef, p, rest)
@@ -948,15 +971,22 @@ class MoeRingPipelineParityAndHloTest(parameterized.TestCase):
     is_host_offload = remat_policy in ("minimal_offloaded", "qkv_proj_offloaded")
 
     def _compile_remat_grad(cfg, policy_override="use_decoder", scan_safe=False):
-      with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
-        decoder = nnx_decoders.NNXDecoder(cfg, mesh, rngs=nnx.Rngs(params=0))
-        if policy_override != "use_decoder":
-          policy = policy_override
-        elif scan_safe:
+      if policy_override != "use_decoder":
+        policy = policy_override
+      else:
+        # Build abstractly outside `jax.set_mesh` (avoids DuplicateSpecError on fsdp_transpose)
+        # since only `get_remat_policy()` / `_get_scan_safe_remat_policy()` are read.
+        with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+          decoder = nnx.eval_shape(lambda: nnx_decoders.NNXDecoder(cfg, mesh, rngs=nnx.Rngs(params=0)))
+        if scan_safe:
           policy = decoder._get_scan_safe_remat_policy()  # pylint: disable=protected-access
         else:
           policy = decoder.get_remat_policy()
-        graphdef, params, rest = nnx.split(_build_moe(cfg, mesh), nnx.Param, ...)
+      with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+        abs_model = nnx.eval_shape(lambda: _build_moe(cfg, mesh))
+      graphdef, params, rest = nnx.split(abs_model, nnx.Param, ...)
+      with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+        x_abs = jax.ShapeDtypeStruct(x.shape, x.dtype)
 
         @functools.partial(jax.checkpoint, policy=policy)
         def layer_fn(p, act):
@@ -969,9 +999,9 @@ class MoeRingPipelineParityAndHloTest(parameterized.TestCase):
           return loss if lb_loss is None else loss + lb_loss.astype(jnp.float32)
 
         grad_fn = jax.value_and_grad(loss_fn, argnums=(0, 1))
-        lowered = jax.jit(grad_fn).lower(params, x)
-        # CPU backend has no pinned_host memory space for .compile() when host-offload policies are active.
-        text = lowered.as_text("hlo") if (is_host_offload and not scan_safe) else (lowered.compile().as_text() or "")
+        lowered = jax.jit(grad_fn).lower(params, x_abs)
+        # XLA:CPU does not support pinned_host memory_space_color, so inspect lowered HLO for host-offload policies.
+        text = lowered.as_text("hlo") if is_host_offload else lowered.compile().as_text()
         return _collectives(text)
 
     for scan_safe in (False, True):
@@ -1012,27 +1042,28 @@ class MoeRingPipelineParityAndHloTest(parameterized.TestCase):
 
     def _qwen_rs_count(cfg, override=None):
       mesh = _make_mesh(cfg, 4)
-      with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
-        # Jit block construction so multi-layer weight init does not dispatch op by op on CPU,
-        # then lower with abstract ShapeDtypeStruct inputs since only HLO text is inspected.
-        def _build():
-          """Constructs the decoder and scannable block under jit for HLO inspection."""
-          dec = nnx_decoders.NNXDecoder(cfg, mesh, model_mode=ctypes.MODEL_MODE_TRAIN, rngs=nnx.Rngs(params=0, dropout=1))
-          blk = qwen3_5.Qwen3_5ScannableBlock(
-              config=cfg,
-              mesh=mesh,
-              model_mode=ctypes.MODEL_MODE_TRAIN,
-              quant=None,
-              rngs=nnx.Rngs(params=0, dropout=1),
-              remat_policy_fn=dec.get_remat_policy(),
-              apply_internal_remat=True,
-          )
-          if override is not None:
-            dec.remat_policy_override = override
-            dec._sync_remat_policy_override(blk)  # pylint: disable=protected-access
-          return blk
 
-        blk = nnx.jit(_build)()
+      def _build():
+        """Constructs the decoder and scannable block abstractly for HLO inspection."""
+        dec = nnx_decoders.NNXDecoder(cfg, mesh, model_mode=ctypes.MODEL_MODE_TRAIN, rngs=nnx.Rngs(params=0, dropout=1))
+        blk = qwen3_5.Qwen3_5ScannableBlock(
+            config=cfg,
+            mesh=mesh,
+            model_mode=ctypes.MODEL_MODE_TRAIN,
+            quant=None,
+            rngs=nnx.Rngs(params=0, dropout=1),
+            remat_policy_fn=dec.get_remat_policy(),
+            apply_internal_remat=True,
+        )
+        if override is not None:
+          dec.remat_policy_override = override
+          dec._sync_remat_policy_override(blk)  # pylint: disable=protected-access
+        return blk
+
+      # Build abstractly outside `jax.set_mesh` (avoids DuplicateSpecError on fsdp_transpose).
+      with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+        blk = nnx.eval_shape(_build)
+      with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
         graphdef, params, rest = nnx.split(blk, nnx.Param, ...)
         y = jax.ShapeDtypeStruct((4, _SEQ, _EMB), jnp.bfloat16)
         pos = jax.ShapeDtypeStruct((4, _SEQ), jnp.int32)
@@ -1087,8 +1118,9 @@ class MoeRingPipelineParityAndHloTest(parameterized.TestCase):
     }
 
     def _compiled_rs_user_counts(cfg, mesh, params, act, upstream):
+      with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+        gdef, _, rest = nnx.split(nnx.eval_shape(lambda: _build_moe(cfg, mesh)), nnx.Param, ...)
       with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
-        gdef, _, rest = nnx.split(_build_moe(cfg, mesh), nnx.Param, ...)
 
         def loss_fn(p, inp):
           out, _, _ = nnx.merge(gdef, p, rest)(inp)
@@ -1258,7 +1290,7 @@ class MoeRingPipelineParityAndHloTest(parameterized.TestCase):
     x, upstream, _ = _make_inputs(cfg_ref, 4)
 
     with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg_ref.logical_axis_rules):
-      ref_model = _build_moe(cfg_ref, mesh)
+      ref_model = nnx.jit(lambda: _build_moe(cfg_ref, mesh))()
       _, shared_params, _ = nnx.split(ref_model, nnx.Param, ...)
       local_e = _NUM_EXPERTS // 2
       # Per-channel QWAG amax tuple `(wi_0_amax, wi_1_amax, wo_amax)` matching `[E, 1, N]` / `[1, 1, N]`.
@@ -1278,7 +1310,8 @@ class MoeRingPipelineParityAndHloTest(parameterized.TestCase):
             moe_ring_pipeline_mode=mode,
             ring_of_experts_row_major_reduce_scatter=(mode != "none"),
         )
-        m_inst = _build_moe(cfg_m, mesh)
+        with jax.set_mesh(None):
+          m_inst = nnx.eval_shape(lambda: _build_moe(cfg_m, mesh))
         gdef, _, rest = nnx.split(m_inst, nnx.Param, ...)
 
         def loss_fn(p, act, amax_tuple):

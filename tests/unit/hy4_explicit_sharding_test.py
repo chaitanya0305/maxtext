@@ -153,13 +153,15 @@ class Hy4ExplicitShardingTest(parameterized.TestCase):
     cfg = _make_config(**(extra_config | {"shard_mode": shard_mode}))
     mesh = maxtext_utils.get_mesh_from_config(cfg)
     with nn_partitioning.axis_rules(cfg.logical_axis_rules), jax.set_mesh(mesh):
-      layer = layer_cls(
-          config=cfg,
-          mesh=mesh,
-          model_mode=MODEL_MODE_TRAIN,
-          rngs=nnx.Rngs(params=0, dropout=0),
-          **ctor_kwargs,
-      )
+      layer = nnx.jit(
+          lambda: layer_cls(
+              config=cfg,
+              mesh=mesh,
+              model_mode=MODEL_MODE_TRAIN,
+              rngs=nnx.Rngs(params=0, dropout=0),
+              **ctor_kwargs,
+          )
+      )()
       nnx.pop(layer, nnx.RngState, nnx.RngCount)
       graphdef, params, state = nnx.split(layer, nnx.Param, ...)
       params = jax.tree.map(
@@ -276,7 +278,7 @@ class Hy4ExplicitShardingTest(parameterized.TestCase):
     )
     mesh = maxtext_utils.get_mesh_from_config(cfg)
     with nn_partitioning.axis_rules(cfg.logical_axis_rules), jax.set_mesh(mesh):
-      head = hy4.Hy4HyperHead(config=cfg, mesh=mesh, rngs=nnx.Rngs(params=0, dropout=0))
+      head = nnx.jit(lambda: hy4.Hy4HyperHead(config=cfg, mesh=mesh, rngs=nnx.Rngs(params=0, dropout=0)))()
       nnx.pop(head, nnx.RngState, nnx.RngCount)
       graphdef, params, state = nnx.split(head, nnx.Param, ...)
       params = jax.tree.map(
@@ -352,13 +354,15 @@ class Hy4ExplicitShardingTest(parameterized.TestCase):
     )
     mesh = maxtext_utils.get_mesh_from_config(cfg)
     with nn_partitioning.axis_rules(cfg.logical_axis_rules), jax.set_mesh(mesh):
-      layer = hy4.Hy4DecoderLayer(
-          config=cfg,
-          mesh=mesh,
-          model_mode=MODEL_MODE_TRAIN,
-          rngs=nnx.Rngs(params=0, dropout=0),
-          layer_idx=0,
-      )
+      layer = nnx.jit(
+          lambda: hy4.Hy4DecoderLayer(
+              config=cfg,
+              mesh=mesh,
+              model_mode=MODEL_MODE_TRAIN,
+              rngs=nnx.Rngs(params=0, dropout=0),
+              layer_idx=0,
+          )
+      )()
       indexer = layer.self_attention.indexer
       self.assertIsNotNone(indexer)
       graphdef, state = nnx.split(indexer)
@@ -500,13 +504,15 @@ class Hy4ExplicitShardingTest(parameterized.TestCase):
     prefill_rules = [(name, rule_overrides.get(name, axes)) for name, axes in cfg.logical_axis_rules]
     mesh = maxtext_utils.get_mesh_from_config(cfg)
     with nn_partitioning.axis_rules(prefill_rules), jax.set_mesh(mesh):
-      layer = hy4.Hy4DecoderLayer(
-          config=cfg,
-          mesh=mesh,
-          model_mode=MODEL_MODE_PREFILL,
-          rngs=nnx.Rngs(params=0, dropout=0),
-          layer_idx=0,
-      )
+      layer = nnx.jit(
+          lambda: hy4.Hy4DecoderLayer(
+              config=cfg,
+              mesh=mesh,
+              model_mode=MODEL_MODE_PREFILL,
+              rngs=nnx.Rngs(params=0, dropout=0),
+              layer_idx=0,
+          )
+      )()
       attn = layer.self_attention
       nnx.pop(attn, nnx.RngState, nnx.RngCount)
       graphdef, params, state = nnx.split(attn, nnx.Param, ...)
@@ -632,6 +638,7 @@ class Hy4ExplicitShardingTest(parameterized.TestCase):
       use_indexer: bool = False,
       inhomogeneous_layer_cycle_interval: int = 1,
       base_num_decoder_layers: int = 4,
+      load_balance_loss_weight: float = 0.0,
   ):
     """Runs a scanned NNXDecoder loss and gradient pass with optional FSDP prefetch."""
     cfg = _make_config(
@@ -641,6 +648,7 @@ class Hy4ExplicitShardingTest(parameterized.TestCase):
         use_indexer=use_indexer,
         inhomogeneous_layer_cycle_interval=inhomogeneous_layer_cycle_interval,
         base_num_decoder_layers=base_num_decoder_layers,
+        load_balance_loss_weight=load_balance_loss_weight,
         moe_flat_fsdp_weights=False,
         ici_fsdp_parallelism=4,
         prefetch_fsdp_weights=prefetch,
@@ -709,7 +717,7 @@ class Hy4ExplicitShardingTest(parameterized.TestCase):
       segment_ids = jax.device_put(segment_ids, data_sharding)
 
       def loss_fn(ep, dp, es, ds):
-        """Computes mean-squared decoder logits loss."""
+        """Computes mean-squared decoder logits loss plus optional MoE load-balance loss."""
         emb_m = nnx.merge(emb_graphdef, ep, es, copy=True)
         dec_m = nnx.merge(dec_graphdef, dp, ds, copy=True)
         logits, _, _ = dec_m(
@@ -720,14 +728,75 @@ class Hy4ExplicitShardingTest(parameterized.TestCase):
             deterministic=True,
             model_mode=MODEL_MODE_TRAIN,
         )
-        return jnp.mean(logits**2)
+        inter = nnx.pop(dec_m, nnx.Intermediate).to_pure_dict()
+        loss = jnp.mean(logits**2)
+        if load_balance_loss_weight > 0.0:
+          lb_losses = jnp.concatenate(
+              [jnp.atleast_1d(x) for x in maxtext_utils.collect_intermediates_by_suffix(inter, "moe_lb_loss")]
+          )
+          lb_weights = jnp.arange(1, lb_losses.shape[0] + 1, dtype=lb_losses.dtype)
+          loss = loss + load_balance_loss_weight * jnp.mean(lb_losses * lb_weights)
+        return loss, inter
 
-      val_and_grad = jax.jit(jax.value_and_grad(loss_fn, argnums=(0, 1)))
-      loss_val, (emb_grads, dec_grads) = val_and_grad(emb_params, dec_params, emb_state, dec_state)
-      return (
-          np.asarray(jax.device_get(loss_val)),
-          jax.tree.map(lambda g: np.asarray(jax.device_get(g)), (emb_grads, dec_grads)),
-      )
+      val_and_grad = jax.jit(jax.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True))
+      (loss_val, inter_val), (emb_grads, dec_grads) = val_and_grad(emb_params, dec_params, emb_state, dec_state)
+      loss_np = np.asarray(jax.device_get(loss_val))
+      grads_np = jax.tree.map(lambda g: np.asarray(jax.device_get(g)), (emb_grads, dec_grads))
+      inter_np = jax.tree.map(lambda v: np.asarray(jax.device_get(v)), inter_val)
+      return loss_np, grads_np, inter_np
+
+  def test_full_hy4_decoder_explicit_prefetch_propagates_sown_moe_intermediates(self):
+    """Sown `moe_lb_loss` propagates, matches auto scan, and differentiates through HY4 MoE layers."""
+    ref_loss, ref_grads, ref_inter = self._run_full_decoder_loss_and_grads(
+        shard_mode="auto",
+        prefetch=False,
+        defer_rs=False,
+        base_num_decoder_layers=4,
+        load_balance_loss_weight=0.1,
+    )
+    exp_loss, exp_grads, exp_inter = self._run_full_decoder_loss_and_grads(
+        shard_mode="explicit",
+        prefetch=True,
+        defer_rs=True,
+        base_num_decoder_layers=4,
+        load_balance_loss_weight=0.1,
+    )
+    self.assertEqual(
+        jax.tree_util.tree_structure(exp_inter),
+        jax.tree_util.tree_structure(ref_inter),
+    )
+    exp_lb = maxtext_utils.collect_intermediates_by_suffix(exp_inter, "moe_lb_loss")
+    self.assertLen(exp_lb, 1)
+    self.assertEqual(exp_lb[0].shape, (3,))
+
+    def _assert_inter_leaf_matches(a, b):
+      self.assertEqual(a.shape, b.shape)
+      if np.issubdtype(a.dtype, np.floating):
+        np.testing.assert_allclose(a, b, rtol=1e-4, atol=1e-4)
+      else:
+        np.testing.assert_array_equal(a, b)
+
+    jax.tree.map(_assert_inter_leaf_matches, exp_inter, ref_inter)
+    np.testing.assert_allclose(exp_loss, ref_loss, rtol=1e-4, atol=1e-4)
+    jax.tree.map(
+        lambda g_exp, g_ref: np.testing.assert_allclose(g_exp, g_ref, rtol=1e-4, atol=1e-4),
+        exp_grads,
+        ref_grads,
+    )
+    # Confirm `moe_lb_loss` cotangent actually changes parameter gradients vs. zero weight.
+    _, exp_grads_no_lb, _ = self._run_full_decoder_loss_and_grads(
+        shard_mode="explicit",
+        prefetch=True,
+        defer_rs=True,
+        base_num_decoder_layers=4,
+        load_balance_loss_weight=0.0,
+    )
+    self.assertFalse(
+        all(
+            np.allclose(a, b, rtol=1e-5, atol=1e-5)
+            for a, b in zip(jax.tree.leaves(exp_grads), jax.tree.leaves(exp_grads_no_lb))
+        )
+    )
 
   @parameterized.named_parameters(
       {
@@ -750,7 +819,7 @@ class Hy4ExplicitShardingTest(parameterized.TestCase):
       inhomogeneous_layer_cycle_interval: int,
       base_num_decoder_layers: int,
   ):
-    ref_loss, ref_grads = self._run_full_decoder_loss_and_grads(
+    ref_loss, ref_grads, _ = self._run_full_decoder_loss_and_grads(
         shard_mode="auto",
         prefetch=False,
         defer_rs=False,
@@ -758,7 +827,7 @@ class Hy4ExplicitShardingTest(parameterized.TestCase):
         inhomogeneous_layer_cycle_interval=inhomogeneous_layer_cycle_interval,
         base_num_decoder_layers=base_num_decoder_layers,
     )
-    exp_loss, exp_grads = self._run_full_decoder_loss_and_grads(
+    exp_loss, exp_grads, _ = self._run_full_decoder_loss_and_grads(
         shard_mode="explicit",
         prefetch=True,
         defer_rs=True,
